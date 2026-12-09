@@ -6,7 +6,10 @@ This deliberately does not assert final tax classification or calculate tax due.
 """
 from pathlib import Path
 from datetime import date, datetime
+import calendar
+import re
 from openpyxl import Workbook, load_workbook
+import pdfplumber
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 
@@ -25,14 +28,15 @@ intro = wb.active
 intro.title = 'Start here'
 intro.append(['Income-tax return working papers — review copy'])
 intro.append(['Generated from files in this folder. This is not an ITR, tax opinion, or filing-ready computation.'])
-intro.append(['Currency in source G&L: USD; INR conversion is not inferred unless explicitly shown in a source worksheet.'])
-intro.append(['Review holding period, residency, law for applicable AY, prescribed FX methodology, RSU salary/basis, foreign tax credit and Schedule FA with a CA.'])
-intro.append(['The input files contain inconsistent periods and spreadsheet errors; see Exceptions. Do not use unresolved rows as final figures.'])
+intro.append(['Period separation: capital gains / other income are organized on FY 2025-26 (1 Apr 2025–31 Mar 2026); Schedule FA assets are organized on CY 2025 (1 Jan–31 Dec 2025).'])
+intro.append(['Source currency remains USD unless INR is explicitly copied from source. Any FX outputs require validation against the applicable statutory rate source/date.'])
+intro.append(['This tool extracts PDF activity lines and workbook records, retains provenance, and flags unmatched items; PDF extraction must be checked against page images.'])
+intro.append(['Formula/rate treatment is not certified as legally compliant. Review residency, tax year, asset classification, source rates and reporting schedules with a CA.'])
 intro.append([])
 intro.append(['Source file', 'Included data'])
 for name, file in SOURCES.items():
     intro.append([file, name])
-intro.append(['PDF statements', 'Not auto-imported into numeric calculations. Verify every row against original broker PDF statements.'])
+intro.append(['PDF statements', 'Activity lines are extracted into PDF activity raw and FY25-26 PDF activity; verify each parsed line against its cited PDF page.'])
 intro.append(['Privacy', 'Output is saved locally; source files are not uploaded or transmitted.'])
 
 
@@ -53,6 +57,49 @@ def dt(v):
 def value(row, headers, key):
     try: return row[headers.index(key)]
     except (ValueError, IndexError): return None
+
+def read_pdf_activities():
+    """Extract transaction lines from E*TRADE cash-activity pages; retain raw lines for audit."""
+    parsed=[]
+    for path in sorted(ROOT.glob('*.pdf')):
+        try:
+            with pdfplumber.open(path) as pdf:
+                first=' '.join((pdf.pages[0].extract_text() or '').split()) if pdf.pages else ''
+                year_match=re.search(r'For the Period .*?(20\d{2})', first, re.I)
+                if not year_match:
+                    parsed.append([None,'UNPARSED',None,None,None,None,path.name,None,'Statement period/year not detected; manual review required.'])
+                    continue
+                statement_year=int(year_match.group(1))
+                for page_no,page in enumerate(pdf.pages,1):
+                    lines=(page.extract_text() or '').splitlines()
+                    inside=False
+                    for line in lines:
+                        if 'CASH FLOW ACTIVITY BY DATE' in line.upper():
+                            inside=True; continue
+                        if inside and ('NET CREDITS' in line.upper() or 'MONEY MARKET FUND' in line.upper() or 'TRANSFERS, CORPORATE ACTIONS' in line.upper()):
+                            inside=False
+                        if not inside: continue
+                        m=re.match(r'^\s*(\d{1,2}/\d{1,2})(?:/((?:19|20)\d{2}))?\s+(.*)$',line)
+                        if not m: continue
+                        mm,dd=map(int,m.group(1).split('/'))
+                        yr=int(m.group(2)) if m.group(2) else statement_year
+                        try: activity_date=date(yr,mm,dd)
+                        except ValueError: continue
+                        detail=m.group(3).strip()
+                        # Statement tables sometimes repeat settlement date immediately after activity date.
+                        detail=re.sub(r'^\d{1,2}/\d{1,2}\s+', '', detail)
+                        # Preserve original line and capture a numeric amount only where a currency amount is printed.
+                        money=re.findall(r'\(?\s*\$?\s*([0-9,]+\.\d{2,4})\s*\)?',detail)
+                        amount=float(money[-1].replace(',','')) if money else None
+                        if amount is not None and re.search(r'\(\s*\$?\s*[0-9,]+\.\d{2,4}\s*\)',detail):
+                            amount=-amount
+                        q=re.search(r'\b([0-9]+\.\d{3})\s+\$([0-9,]+\.\d{2,4})\s+\$?[0-9,]+\.\d{2}',detail)
+                        qty=float(q.group(1)) if q else None
+                        unit=float(q.group(2).replace(',','')) if q else None
+                        parsed.append([activity_date,detail.split()[0] if detail else '',detail,amount,qty,unit,path.name,page_no,'USD amount parsed from PDF line; verify against statement.'])
+        except Exception as exc:
+            parsed.append([None,'UNPARSED',None,None,None,None,path.name,None,f'PDF read failed: {exc}'])
+    return parsed
 
 def load_g_l(file):
     if not (ROOT / file).exists(): return [], []
@@ -86,7 +133,32 @@ for key in ('AMD G&L','QCOM G&L'):
             # USD figures only: the result sheet must not imply INR tax treatment.
             pass
 if not all_gains: issues.append(['G&L sources','No sale rows found. Confirm the source workbook formats.'])
+fy_cg=sheet('FY25-26 capital gains',['Ticker','Plan type','Qty','Acquired','Sold','Adjusted basis USD','Proceeds USD','Adjusted gain USD','Source workbook','Review status'])
+for r in all_gains:
+    if isinstance(r[4],date) and date(2025,4,1)<=r[4]<=date(2026,3,31):
+        fy_cg.append([r[0],r[1],r[2],r[3],r[4],r[7],r[8],r[10],r[12],'Review INR conversion method and tax classification; match PDF sale evidence.'])
 
+# PDF activity is an independent evidence layer; raw descriptions remain alongside parsed values.
+pdf_rows=read_pdf_activities()
+pdf_sheet=sheet('PDF activity raw',['Activity date','Activity type','Raw description','Parsed amount USD','Quantity','Unit price USD','Source PDF','PDF page','Parser note'])
+for r in pdf_rows: pdf_sheet.append(r)
+fy_pdf=sheet('FY25-26 PDF activity',['Activity date','Activity type','Raw description','Parsed amount USD','Quantity','Unit price USD','Source PDF','PDF page','Review note'])
+for r in pdf_rows:
+    if isinstance(r[0],date) and date(2025,4,1)<=r[0]<=date(2026,3,31):
+        fy_pdf.append(r[:8]+['Income/cash activity only; classify tax treatment and convert using verified applicable FX method.'])
+
+recon=sheet('Sale reconciliation',['Ticker','G&L sale date','G&L quantity','G&L proceeds USD','PDF evidence match','PDF source / page','PDF raw description','Variance USD','Status'])
+for r in all_gains:
+    ticker, qty, sold, proceeds = r[0], r[2], r[4], r[8]
+    candidates=[p for p in pdf_rows if p[0]==sold and p[1].lower()=='sold' and p[4]==qty]
+    hit=next((p for p in candidates if p[3] is not None and abs(abs(p[3])-float(proceeds or 0))<0.02),None)
+    status='MATCHED' if hit else ('PDF has sale but amount/lot differs' if candidates else 'NO MATCH IN UPLOADED PDFS — obtain statement covering sale date')
+    recon.append([ticker,sold,qty,proceeds,'Yes' if hit else 'No',f'{hit[6]} p.{hit[7]}' if hit else '',hit[2] if hit else '',round(abs(hit[3])-float(proceeds or 0),4) if hit else None,status])
+    if not hit: issues.append([SOURCES.get('AMD G&L' if ticker=='AMD' else 'QCOM G&L','G&L'),f'{ticker} sale dated {sold}: no exact PDF sale line match by date, quantity and proceeds; confirm source statement coverage.'])
+for r in pdf_rows:
+    if r[1]=='UNPARSED': issues.append([r[6],r[8]])
+
+# Calendar-year foreign-asset extract: do not use FY dates to filter this Schedule FA working layer.
 fa=sheet('FA source records',['Asset','Acquisition date','Quantity','Unit value USD','Acquisition FX INR/USD','Source INR total','Sale date','Sold qty','Sale proceeds USD','Sale FX INR/USD','Closing / peak value (source)','Source workbook','Source sheet','Review note'])
 source=ROOT/SOURCES['Return calculation workbook']
 if source.exists():
@@ -100,6 +172,12 @@ if source.exists():
             errvals=[str(v) for v in row if isinstance(v,str) and v.startswith('#')]
             fa.append([row[0],dt(row[1]),row[2],row[3],row[4],row[5],dt(row[6]),row[7],row[8],row[9],row[14],SOURCES['Return calculation workbook'],'FA VALUATION','Check source formula/value errors: '+', '.join(sorted(set(errvals))) if errvals else 'Verify valuation date, reporting period, ownership and supporting statement.'])
             if errvals: issues.append([SOURCES['Return calculation workbook'], f"FA row {row[0]} {dt(row[1])}: contains Excel error value(s) {', '.join(sorted(set(errvals)))}; do not rely on calculated cells."])
+    if 'FA VALUATION' in x.sheetnames:
+        srcfa=x['FA VALUATION']
+        al=sheet('FY26 AL source',['Ticker','Acquisition date','Original shares','Shares at 31-Mar-2026 (source col U)','Cost at 31-Mar-2026 INR (source col V)','Source workbook/sheet','Review note'])
+        for row in srcfa.iter_rows(min_row=3,values_only=True):
+            if row and isinstance(row[0],str) and isinstance(row[1],(date,datetime)):
+                al.append([row[0],dt(row[1]),row[2],row[20],row[21],'final Calculation sheet-2025-26- DEEPAK.xlsx / FA VALUATION','Source columns are headed “For AL declaration”; this FY-end amount is separate from CY2025 Schedule FA. Validate Schedule AL applicability and values.'])
     if 'G&L' in x.sheetnames:
         ws=x['G&L']
         # This tab contains INR figures but formulas/data in original file may be inconsistent.
@@ -110,6 +188,19 @@ if source.exists():
             s.append([row[0],dt(row[1]),row[2],row[3],row[4],row[5],dt(row[7]),row[8],row[9],row[10],row[12],rownum,'Transcribed from source; check FX methodology and formulas independently.'+((' Source errors: '+', '.join(errs)) if errs else '')])
             if errs: issues.append([SOURCES['Return calculation workbook'],f'G&L row {rownum}: source contains Excel errors {", ".join(errs)}.'])
 
+fa_cy=sheet('CY2025 FA working',['Asset','Acquisition date','Quantity in source','Sale date if any','Source closing value','Source workbook/sheet','Period inclusion','Review note'])
+for r in fa.iter_rows(min_row=2,values_only=True):
+    acquired=dt(r[1]); sold=dt(r[6])
+    if isinstance(acquired,date) and acquired<=date(2025,12,31) and (not isinstance(sold,date) or sold>=date(2025,1,1)):
+        fa_cy.append([r[0],acquired,r[2],sold,r[10],f'{r[11]} / {r[12]}','Potential CY2025 holding; validate holding dates and peak/closing share counts.','This is a raw lot-level input, not a completed Schedule FA amount.'])
+
+periods=sheet('Period basis',['Workstream','Tax/reporting period in this workbook','Cut-off','Treatment'])
+periods.append(['Capital gains and other income','FY 2025-26','01-Apr-2025 to 31-Mar-2026','Filter transfers/income by the relevant accrual/receipt/transfer dates and retain source evidence.'])
+periods.append(['Foreign assets — Schedule FA working','Calendar year 2025','01-Jan-2025 to 31-Dec-2025','Track assets held at any time during CY2025 and obtain initial/peak/closing data and ownership fields; this tab is not the filing schedule.'])
+periods.append(['QCOM G&L sales in source','FY 2026-27 dates','13-May-2026','Excluded from FY25-26 filtered capital-gain tab; verify that sale date against the later broker statement.'])
+periods.append(['INR translation','Rule-specific, income-category dependent','See current applicable Act/Rules and ITR instructions','Do not apply one generic exchange-rate date to capital gains, salary/perquisite, dividends, and bank interest. Have source/rate dates validated.'])
+
+income_records=[]
 income=sheet('Other income source',['Date','Category/source section','Gross USD / amount','FX INR per unit','Gross INR source','Foreign tax USD / amount','Tax credit INR source','Source workbook','Source sheet','Review note'])
 if source.exists():
     x=load_workbook(source,data_only=True,read_only=True)
@@ -121,7 +212,79 @@ if source.exists():
                 if row[0].strip().lower() in ('for fa declaration','for ios','interest'): section=row[0].strip()
                 continue
             if isinstance(row[0],(date,datetime)) and isinstance(row[1],(int,float)):
-                income.append([dt(row[0]),section,row[1],row[2],row[3],row[4],row[5],SOURCES['Return calculation workbook'],'dividend','Reconcile gross payment and tax withheld to broker/tax voucher; confirm correct tax year and FX rule.'])
+                entry=[dt(row[0]),section,row[1],row[2],row[3],row[4],row[5],SOURCES['Return calculation workbook'],'dividend','Reconcile gross payment and tax withheld to broker/tax voucher; confirm correct tax year and FX rule.']
+                income.append(entry); income_records.append(entry)
+
+# Build FY income evidence from PDF lines; only dividend INR uses the source workbook's prior-month TT BUY lookup as a provisional Rule 115 mapping.
+pdf_income=sheet('FY25-26 PDF income',['Date','PDF activity','Gross / withholding USD','FX date from source','Source TT BUY INR/USD','Provisional gross INR (dividend only)','Excel source match','PDF file/page','Rule / review note'])
+fx_points=[]
+if source.exists():
+    rates_wb=load_workbook(source,data_only=True,read_only=True)
+    if 'exchangerate' in rates_wb.sheetnames:
+        for rr in rates_wb['exchangerate'].iter_rows(min_row=2,values_only=True):
+            if isinstance(rr[0],(date,datetime)) and isinstance(rr[1],(int,float)):
+                fx_points.append((dt(rr[0]),float(rr[1])))
+def preceding_month_end(d):
+    first=date(d.year,d.month,1)
+    prev=date(first.year-1,12,1) if first.month==1 else date(first.year,first.month-1,1)
+    return date(prev.year,prev.month,calendar.monthrange(prev.year,prev.month)[1])
+for r in pdf_rows:
+    d,kind,detail,amount=r[0],r[1],r[2],r[3]
+    if not isinstance(d,date) or not (date(2025,4,1)<=d<=date(2026,3,31)): continue
+    if kind not in ('Qualified','Interest','Tax'): continue
+    fx_date=preceding_month_end(d)
+    avail=[(rd,rate) for rd,rate in fx_points if rd<=fx_date]
+    chosen=max(avail,key=lambda x:x[0]) if avail else (None,None)
+    is_div=kind=='Qualified'
+    matches=[x for x in income_records if x[0]==d and amount is not None and abs((x[5] if kind=='Tax' else x[2])-abs(amount))<0.02]
+    pdf_income.append([d,detail,amount,chosen[0],chosen[1],round(amount*chosen[1],2) if is_div and chosen[1] is not None and amount is not None else None,'MATCH' if matches else 'No matching date/gross in Excel income tab',f'{r[6]} p.{r[7]}','Dividend INR uses prior-month FX lookup from the workbook; confirm the underlying rate source is the prescribed SBI TT buying rate. Bank-interest conversion and foreign-tax-credit FX require separate validation.'])
+
+# Arithmetic checks are distinct from legal-rule validation: passing arithmetic is not proof the tax treatment/rate source is correct.
+audit=sheet('Formula audit',['Area','Arithmetic / formula tested','Result','Potential tax-rule / source-data check'])
+basis_checks=[]; gain_checks=[]
+for r in all_gains:
+    acq,ordinary,basis,proceeds,broker_gain,adj_gain=r[5],r[6],r[7],r[8],r[9],r[10]
+    if all(isinstance(v,(int,float)) for v in (acq,ordinary,basis)):
+        basis_checks.append(abs(basis-(acq+ordinary))<0.02)
+    if all(isinstance(v,(int,float)) for v in (proceeds,acq,broker_gain)):
+        gain_checks.append(abs(broker_gain-(proceeds-acq))<0.02)
+    if all(isinstance(v,(int,float)) for v in (proceeds,basis,adj_gain)):
+        gain_checks.append(abs(adj_gain-(proceeds-basis))<0.02)
+audit.append(['Broker G&L','Adjusted basis = acquisition cost + ordinary income recognized',f'{sum(basis_checks)}/{len(basis_checks)} imported lots pass within $0.02','Reconcile RSU vest/perquisite amounts and ESPP adjustments to payroll and broker lot records.'])
+audit.append(['Broker G&L','Gain = proceeds − original cost; adjusted gain = proceeds − adjusted basis',f'{sum(gain_checks)}/{len(gain_checks)} arithmetic checks pass within $0.02','This verifies source arithmetic only, not Indian classification, loss adjustments, costs, or the statutory INR computation.'])
+source_path=ROOT/SOURCES['Return calculation workbook']
+if source_path.exists():
+    formula_wb=load_workbook(source_path,data_only=False,read_only=True)
+    value_wb=load_workbook(source_path,data_only=True,read_only=True)
+    fa_formula= formula_wb['FA VALUATION']; fa_values=value_wb['FA VALUATION']
+    close_checks=[]; peak_checks=[]; cost_checks=[]
+    for row in range(3,fa_values.max_row+1):
+        vals=[fa_values.cell(row,col).value for col in range(1,23)]
+        if not isinstance(vals[0],str) or not isinstance(vals[1],(date,datetime)): continue
+        if all(isinstance(vals[j],(int,float)) for j in (2,3,4,5)):
+            cost_checks.append(abs(vals[5]-vals[2]*vals[3]*vals[4])<0.02)
+        if all(isinstance(vals[j],(int,float)) for j in (11,12,13,14)):
+            close_checks.append(abs(vals[14]-vals[11]*vals[12]*vals[13])<0.02)
+        if all(isinstance(vals[j],(int,float)) for j in (2,16,18,19)):
+            peak_checks.append(abs(vals[19]-vals[2]*vals[16]*vals[18])<0.02)
+    audit.append(['FA VALUATION','Initial value = shares × source share price × source FX',f'{sum(cost_checks)}/{len(cost_checks)} numeric rows pass','FX lookup is prior-month-end TT BUY; official Schedule FA guidance refers to conversion at relevant valuation/investment dates. Verify source rate/date and required rules.'])
+    audit.append(['FA VALUATION','Closing value = remaining shares × 31-Dec price × 31-Dec FX',f'{sum(close_checks)}/{len(close_checks)} numeric rows pass','Confirm CY2025 closing position and rate; closing arithmetic does not validate the actual holdings/price source.'])
+    audit.append(['FA VALUATION','Peak value = original shares × peak share price × FX at peak-price date',f'{sum(peak_checks)}/{len(peak_checks)} numeric rows pass','Peak lookup ends at end-of-month of sale/closing date; for a mid-month disposal it can include prices after disposal. Use shares held on each date and exact CY peak date.'])
+    formula_error_count=sum(1 for row in fa_values.iter_rows() for c in row if c.data_type=='e')
+    audit.append(['FA VALUATION','Unused-row formulas / lookup cache',f'{formula_error_count} cached error cells in source sheet','Many are blank/filler rows; populated 2026 acquisition and #REF/#N/A cells still need correction. Avoid using error cells.'])
+    # Compare all populated dividend arithmetic without adding overlapping purpose-specific sections.
+    div_values=value_wb['dividend']; div_checks=[]
+    for row in div_values.iter_rows(min_row=1,values_only=True):
+        if len(row)>5 and isinstance(row[0],(date,datetime)) and all(isinstance(row[i],(int,float)) for i in (1,2,3)):
+            div_checks.append(abs(row[3]-row[1]*row[2])<0.02)
+    audit.append(['dividend','INR gross = gross USD × workbook FX',f'{sum(div_checks)}/{len(div_checks)} numeric rows pass','Prior-month TT BUY date is consistent with Rule 115 dividend specified-date method only if the rate source/date and tax-year rule are correct. Do not add overlapping “FA Declaration” and “IOS” sections.'])
+    if 'G&L' in value_wb.sheetnames:
+        gl=value_wb['G&L']; inr_checks=[]
+        for row in gl.iter_rows(min_row=3,values_only=True):
+            if row[0] and isinstance(row[0],str) and all(isinstance(row[i],(int,float)) for i in (3,4,5,8,9,10,12)):
+                inr_checks.extend([abs(row[5]-row[3]*row[4])<0.05,abs(row[10]-row[8]*row[9])<0.05,abs(row[12]-(row[10]-row[5]))<0.05])
+        audit.append(['G&L INR','Basis INR = adjusted USD basis × acquisition FX; proceeds INR = proceeds USD × sale FX; gain = proceeds − basis',f'{sum(inr_checks)}/{len(inr_checks)} numeric arithmetic checks pass','Arithmetic matches the source sheet. Confirm whether the chosen acquisition/sale FX dates and exchange-rate source satisfy applicable provisions for this income and taxpayer.'])
+    audit.append(['Income-tax FX','Statutory conversion method','NOT CERTIFIED','Rule 115 specified dates vary by income type. The workbook uses prior-month FX broadly; review capital-gain, salary/perquisite, dividend and bank-interest conversions separately with a CA and authoritative SBI TT buying-rate evidence.'])
 
 # Summary is deliberately descriptive, without asserting final taxable amount or tax due.
 summary=sheet('Review summary',['Measure','Source-derived value','Currency / status','Interpretation'])
@@ -135,7 +298,15 @@ ex=sheet('Exceptions',['Source','Issue requiring review'])
 issues.extend([
     ['Return calculation workbook','Workbook is named for 2025-26 but contains transactions dated May 2026 and other values after FY 2025-26. Confirm intended financial year and do not combine periods blindly.'],
     ['Return calculation workbook','FA VALUATION source includes formula errors (#REF!, #N/A, #VALUE!) in rows. Rebuild these values from reliable statement/market/FX evidence.'],
-    ['All sources','No automatic PDF extraction or matching is performed in this first version. Reconcile imported rows to each original PDF and holdings statement.'],
+    ['PDF import','PDF activity parser is tuned to the supplied Morgan Stanley/E*TRADE statement layout. Verify all extracted lines; image-only/changed layouts may be missed. Sale reconciliation identifies the AMD match and missing QCOM May-2026 sale statements.'],
+    ['Period basis','Schedule FA working data is calendar-year CY2025. Capital gains and other income are separated on FY2025-26; source rows outside those cut-offs remain visible but excluded from filtered tabs.'],
+    ['Formula review','See Formula audit: source arithmetic is tested, but rate methodology and legal compliance are separately flagged and not certified.'],
+    ['FX/legal review','Rule 115 uses specified dates that vary by income class; workbook lookups use a broad prior-month rate approach. Verify against official SBI TT buying-rate source and current applicable law.'],
+    ['FA peak formula','AMD 41-share lot is sold 13-Aug-2025, but its source peak-price date is 29-Oct-2025; the formula looks through 31-Dec-2025 while applying the full lot. Recalculate peak value only over dates when shares were held.'],
+    ['AL vs FA','Columns U/V on FA VALUATION are explicitly marked “For AL declaration” and calculate shares/cost at 31-Mar-2026. Keep this FY-end Schedule AL working separate from calendar-year CY2025 Schedule FA.'],
+    ['Rule 115','Official Rule 115 specifies different FX dates by income type: e.g. capital gains, dividends and salary have separate specified-date clauses. The workbook’s prior-month lookups need category-by-category validation against the correct rate source.'],
+
+
     ['Capital gains','Broker labels and foreign tax accounting are not a determination of Indian capital-gains classification. Confirm applicable asset rules, holding period, residency and tax year with a CA.'],
     ['Schedule FA','Source values alone do not determine required Schedule FA fields or reporting period. Confirm applicable ITR instructions and account/asset disclosures.'],
 ])
