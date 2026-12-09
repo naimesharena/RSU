@@ -222,12 +222,18 @@ if source.exists():
     rates_wb=load_workbook(source,data_only=True,read_only=True)
     if 'exchangerate' in rates_wb.sheetnames:
         for rr in rates_wb['exchangerate'].iter_rows(min_row=2,values_only=True):
-            if isinstance(rr[0],(date,datetime)) and isinstance(rr[1],(int,float)):
-                fx_points.append((dt(rr[0]),float(rr[1])))
+            if isinstance(rr[0],(date,datetime)) and rr[1] is not None:
+                try:
+                    rate=float(rr[1])
+                    if rate!=0: fx_points.append((dt(rr[0]),rate))
+                except (TypeError,ValueError): pass
 def preceding_month_end(d):
     first=date(d.year,d.month,1)
     prev=date(first.year-1,12,1) if first.month==1 else date(first.year,first.month-1,1)
     return date(prev.year,prev.month,calendar.monthrange(prev.year,prev.month)[1])
+def rate_on_or_before(cutoff):
+    available=[(rd,rate) for rd,rate in fx_points if rd<=cutoff]
+    return max(available,key=lambda x:x[0]) if available else (None,None)
 for r in pdf_rows:
     d,kind,detail,amount=r[0],r[1],r[2],r[3]
     if not isinstance(d,date) or not (date(2025,4,1)<=d<=date(2026,3,31)): continue
@@ -277,13 +283,46 @@ if source_path.exists():
     for row in div_values.iter_rows(min_row=1,values_only=True):
         if len(row)>5 and isinstance(row[0],(date,datetime)) and all(isinstance(row[i],(int,float)) for i in (1,2,3)):
             div_checks.append(abs(row[3]-row[1]*row[2])<0.02)
-    audit.append(['dividend','INR gross = gross USD × workbook FX',f'{sum(div_checks)}/{len(div_checks)} numeric rows pass','Prior-month TT BUY date is consistent with Rule 115 dividend specified-date method only if the rate source/date and tax-year rule are correct. Do not add overlapping “FA Declaration” and “IOS” sections.'])
+    audit.append(['dividend','INR gross = gross USD × workbook FX',f'{sum(div_checks)}/{len(div_checks)} numeric rows pass','Do not add overlapping “FA Declaration” and “IOS” sections; source summary totals include overlapping transaction dates.'])
+    div_fx_checks=[]
+    for row in div_values.iter_rows(min_row=1,values_only=True):
+        if len(row)>2 and isinstance(row[0],datetime) and isinstance(row[2],(int,float)):
+            expected=rate_on_or_before(preceding_month_end(row[0].date()))[1]
+            if expected is not None: div_fx_checks.append(abs(row[2]-expected)<0.00001)
+    audit.append(['Dividend embedded FX','Dividend rate formula/cache vs exchangerate TT BUY values at prior-month end',f'{sum(div_fx_checks)}/{len(div_fx_checks)} populated dividend rates match the embedded table','This confirms lookup mechanics and the workbook’s own rate series. Under Rule 115 the specified date for dividend income is category-specific; independently confirm the source series is the right official rate series.'])
     if 'G&L' in value_wb.sheetnames:
         gl=value_wb['G&L']; inr_checks=[]
         for row in gl.iter_rows(min_row=3,values_only=True):
             if row[0] and isinstance(row[0],str) and all(isinstance(row[i],(int,float)) for i in (3,4,5,8,9,10,12)):
                 inr_checks.extend([abs(row[5]-row[3]*row[4])<0.05,abs(row[10]-row[8]*row[9])<0.05,abs(row[12]-(row[10]-row[5]))<0.05])
-        audit.append(['G&L INR','Basis INR = adjusted USD basis × acquisition FX; proceeds INR = proceeds USD × sale FX; gain = proceeds − basis',f'{sum(inr_checks)}/{len(inr_checks)} numeric arithmetic checks pass','Arithmetic matches the source sheet. Confirm whether the chosen acquisition/sale FX dates and exchange-rate source satisfy applicable provisions for this income and taxpayer.'])
+        audit.append(['G&L INR','Basis INR = adjusted USD basis × acquisition FX; proceeds INR = proceeds USD × sale FX; gain = proceeds − basis',f'{sum(inr_checks)}/{len(inr_checks)} numeric arithmetic checks pass','Arithmetic matches the source sheet. Confirm whether the chosen acquisition/sale FX dates satisfy the applicable provisions.'])
+        fx_checks=[]; fx_formula_refs=[]
+        for row in gl.iter_rows(min_row=3,values_only=True):
+            if not row or not isinstance(row[1],datetime): continue
+            d_buy=row[1].date(); d_sell=row[7].date() if isinstance(row[7],datetime) else None
+            expected_buy=rate_on_or_before(preceding_month_end(d_buy))[1]
+            if isinstance(row[4],(int,float)) and expected_buy is not None: fx_checks.append(abs(row[4]-expected_buy)<0.00001)
+            if d_sell and isinstance(row[9],(int,float)):
+                expected_sell=rate_on_or_before(preceding_month_end(d_sell))[1]
+                if expected_sell is not None: fx_checks.append(abs(row[9]-expected_sell)<0.00001)
+        for addr in ('E3','J3'):
+            form=formula_wb['G&L'][addr].value
+            if hasattr(form,'text'): form=form.text
+            fx_formula_refs.append('exchangerate!B:B' in str(form))
+        audit.append(['Embedded FX source','G&L lookup reference and cached rates vs the workbook exchangerate tab (TT BUY column)',f'{sum(fx_checks)}/{len(fx_checks)} populated G&L rate values match; formulas reference exchangerate!B:B' if all(fx_formula_refs) else 'Formula reference check failed','Yes—the rates are read from this workbook’s exchangerate tab, not fetched externally. This verifies the workbook lookup, not the independent provenance/official authenticity of the rate history.'])
+        fa_fx_checks=[]
+        for row in fa_values.iter_rows(min_row=3,values_only=True):
+            if not row or not isinstance(row[1],datetime): continue
+            if isinstance(row[4],(int,float)):
+                expected=rate_on_or_before(preceding_month_end(row[1].date()))[1]
+                if expected is not None: fa_fx_checks.append(abs(row[4]-expected)<0.00001)
+            if isinstance(row[13],(int,float)):
+                expected=rate_on_or_before(date(2025,12,31))[1]
+                if expected is not None: fa_fx_checks.append(abs(row[13]-expected)<0.00001)
+            if isinstance(row[17],datetime) and isinstance(row[18],(int,float)):
+                expected=rate_on_or_before(preceding_month_end(row[17].date()))[1]
+                if expected is not None: fa_fx_checks.append(abs(row[18]-expected)<0.00001)
+        audit.append(['FA embedded FX','Acquisition / peak-date / CY closing lookup values vs exchangerate tab',f'{sum(fa_fx_checks)}/{len(fa_fx_checks)} populated FX values match the embedded table','FA lookups also use the workbook rate table. The audit found a separate peak-date window problem; matching FX does not validate the share quantity/valuation dates.'])
     audit.append(['Income-tax FX','Statutory conversion method','NOT CERTIFIED','Rule 115 specified dates vary by income type. The workbook uses prior-month FX broadly; review capital-gain, salary/perquisite, dividend and bank-interest conversions separately with a CA and authoritative SBI TT buying-rate evidence.'])
 
 # Summary is deliberately descriptive, without asserting final taxable amount or tax due.
