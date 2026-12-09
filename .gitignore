@@ -1,0 +1,7 @@
+# Local client records and generated output must not be committed.
+/client-data/
+/workpapers/
+/income_tax_return_working.xlsx
+/.venv/
+/__pycache__/
+*.py[cod]

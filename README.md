@@ -1,48 +1,50 @@
-# India Tax Workbench (prototype)
+# Local tax working-paper tool
 
-A browser-only organizer for Indian individual taxpayers tracking foreign share sales, foreign assets and other income. Open `index.html` directly, or run a local static server:
+A local/offline, one-client-at-a-time organizer for Indian tax working papers based on the supported Morgan Stanley/E*TRADE PDF and Excel layouts in this repository. It creates a review workbook, not an ITR or a filing-ready tax computation. It does not send source files anywhere.
 
-```sh
-python3 -m http.server 8000 --bind 0.0.0.0
-```
+## Use it for another client
 
-The interface does not upload records. Entries are persisted in the browser's `localStorage`; use **Download backup (JSON)** before clearing browser data or changing device. CSV export provides separate sections for capital gains, foreign asset records and other income.
-
-## Generate the result workbook from the uploaded Excel files
-
-Install the dependencies and run from the repository folder:
+1. Install Python 3.10+ on the machine.
+2. Put **only one client’s** PDFs and Excel exports in a separate local folder. Supported Excel layouts are: a calculation workbook with `FA VALUATION`, `G&L`, `dividend`, and `exchangerate` tabs; one or more `G&L_Expanded` exports; and one or more `Sellable`/ByStatus exports. PDF extraction supports the supplied E*TRADE cash activity layout.
+3. From this project directory, install dependencies once:
 
 ```sh
 python3 -m venv .venv
-. .venv/bin/activate
+. .venv/bin/activate          # Windows PowerShell: .venv\\Scripts\\Activate.ps1
 pip install -r requirements.txt
-python build_tax_working.py
 ```
 
-This creates `income_tax_return_working.xlsx` with source tabs, PDF activity extraction, separate FY/CY working tabs, sale reconciliation, formula arithmetic checks and `Exceptions`. Schedule FA working is explicitly calendar-year CY2025 (1 Jan–31 Dec 2025); capital gains / other income are filtered to FY2025-26 (1 Apr 2025–31 Mar 2026). The source workbook's separate columns marked “For AL declaration” are retained in a distinct FY26 AL tab. The current source scan found five G&L sale lots, 21 FA lot rows, 18 source workbook dividend/interest rows, and extracted activity lines from the supplied E*TRADE PDFs. The AMD sale reconciles by date/quantity/proceeds to its PDF; the four QCOM sales are dated May 2026 and no matching statement is uploaded. Sellable lots from both ByStatus workbooks are imported and match 16/16 FA source lots by ticker, acquisition date and quantity; their report-as-of date is missing, so they are for lot-level validation only, not CY2025 valuations. The workbook contains errors such as `#REF!` / `#N/A`; these are specifically surfaced. Formula audit checks arithmetic but does not certify tax-rule treatment. The result is **not a final taxable-income or tax-due computation**.
+4. Generate that client’s workpaper, changing folder, neutral label and year parameters as needed:
 
-## What the browser app currently does
+```sh
+python build_tax_working.py \
+  --input-dir client-data/client-001 \
+  --output workpapers/client-001.xlsx \
+  --client-label "Client 001" \
+  --financial-year-start 2025 \
+  --fa-calendar-year 2025
+```
 
-- Calculates INR proceeds less INR adjusted cost basis and sale costs for manually entered foreign share lots.
-- Keeps foreign asset peak/closing value and ownership/source notes for later Schedule FA review.
-- Tracks gross other income and foreign tax withheld separately.
-- Shows a transparent summary and export; users classify holding period manually/provisionally.
+`--financial-year-start 2025` means 1 Apr 2025–31 Mar 2026. `--fa-calendar-year 2025` means 1 Jan–31 Dec 2025. The default periods are those same years. These arguments filter the workpaper; they do not rewrite fixed dates embedded in a source Excel workbook. Use a calculation workbook built for the selected period and review any source-cutoff mismatch reported on the Exceptions tab. Keep each client’s source folder and output separate; use a neutral label, not a PAN or other sensitive identifier. The generated workbook retains file/sheet/page provenance and flags unmatched or uncertain rows.
 
-## Uploaded material reviewed
+The browser `index.html` is a separate manual-entry organizer. Its browser storage is not separated by client, so do **not** use one browser profile to retain multiple clients’ records. For separate people, use a distinct local input folder and generated file for each run.
 
-The repository includes Morgan Stanley/E*TRADE broker statements, expanded AMD/QCOM G&L and holdings workbooks, and a 2025–26 calculation workbook. `build_tax_working.py` parses the statements’ cash-flow activity pages and imports the known Excel layouts locally. It retains the raw PDF line, source filename/page, source workbook/sheet and a sale-reconciliation status. The PDF parser is tailored to these statement layouts; verify every parsed line and treat unparsed or unmatched items as exceptions. It does not read encrypted/image-only PDFs or fully reconstruct broker lot histories.
+## What the generated workbook contains
 
-## Important gaps before production / filing use
+- Raw G&L, PDF activity, ByStatus lots, source INR G&L, FA, and income records.
+- Period-filtered capital gains/other-income work for the selected financial year and foreign-asset work for the selected calendar year.
+- Lot-level ByStatus comparison, PDF-to-G&L sale reconciliation, embedded-Excel FX lookup checks, formula arithmetic checks, and an Exceptions tab.
+- The existing calculation workbook’s market/FX-derived values are imported with provenance; the generator does not independently recreate every historical market price or certify the source rate series.
 
-- PDF activity extraction is limited to the supplied E*TRADE cash-flow tables; no general-purpose broker parser, automated lot matching, corporate-action handling, or duplicate detection.
-- No automatic RBI/Rule 115 or other prescribed exchange-rate sourcing, date-specific valuation, or rate audit trail. FX is explicitly entered by the user.
-- No automatic residency, assessment-year, holding-period or capital-gains tax classification/rates; these must be decided under the applicable law and checked by a tax professional.
-- No calculation of total tax, surcharge, cess, advance tax, interest, treaty relief or Foreign Tax Credit / Form 67.
-- The workbook separates CY2025 asset working from FY2025-26 income working but does not implement the full Schedule FA schema. Peak/closing values and ownership/account details need source documentation and professional validation.
-- This is not an ITR filing or government portal integration.
+## Limitations and tax review
 
-For trustworthy results, the next phase should begin with agreed tax year and taxpayer residency facts, documented rules and test cases reviewed by a Chartered Accountant. Then implement tested import adapters for each statement format, store provenance for every imported/overridden value, and reconcile all transactions to broker totals. Do not treat a net gain as final taxable income until classification, applicable law and return schedules are validated.
+- The PDF parser is designed for the supplied E*TRADE cash-activity pages. Verify every extracted line against its cited page; different layouts, encrypted files, scans, and image-only pages may not parse.
+- G&L/ByStatus matching is not a complete lot-accounting engine. It does not reliably handle every corporate action, partial sale, duplicate row or missing acquisition record.
+- It reads FX data from the provided calculation workbook’s `exchangerate` sheet. It does not fetch exchange rates from a government or bank service. Formula agreement with that sheet is not proof that the data source/date is legally appropriate.
+- Formula audits test arithmetic and selected workbook lookup mechanics; they do not certify treatment under the applicable Income-tax Act/Rules, classification, residency, cost basis, foreign tax credit, or return schedules.
+- Peak/closing foreign-asset amounts, ownership and reporting fields must be reconciled to the correct period and statements. Schedule FA working is not the final Schedule FA form.
+- No total tax, surcharge, cess, advance tax, treaty relief, Form 67, or ITR filing is produced. Have an Indian tax professional review the workpaper before filing.
 
-## Privacy / testing
+## Privacy and safety
 
-Everything runs client-side. Do not deploy as-is on a shared device, because browser storage is local to that browser profile and has no login or encryption. The repository includes uploaded financial documents; do not publish or share the repository or preview without removing those files and obtaining the owner's permission. The app does not read those uploads.
+The source documents in this repository include personal financial data. Do not publish this repository or its preview. For use with other people, use separate local folders, do not commit client files, and store generated workpapers securely. `client-data/`, `workpapers/`, `.venv/` and Python cache folders are git-ignored.
