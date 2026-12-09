@@ -4,6 +4,8 @@ A local/offline, one-client-at-a-time organizer for Indian tax working papers ba
 
 ## Use it for another client
 
+For a desktop window, install the dependencies as below, then run `python tax_workpaper_gui.py`. Choose one client input folder, output workbook path, client label and periods in the window, then click **Generate workpaper**. The window shows progress and a shortcut to the output folder. Tkinter is included with many Python installers; on Linux install the OS package that provides `python3-tk` if it is missing. If the GUI cannot start, use the CLI instructions below.
+
 1. Install Python 3.10+ on the machine.
 2. Put **only one client’s** PDFs and Excel exports in a separate local folder. Supported Excel layouts are: a calculation workbook with `FA VALUATION`, `G&L`, `dividend`, and `exchangerate` tabs; one or more `G&L_Expanded` exports; and one or more `Sellable`/ByStatus exports. PDF extraction supports the supplied E*TRADE cash activity layout.
 3. From this project directory, install dependencies once:
