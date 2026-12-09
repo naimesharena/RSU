@@ -4,7 +4,7 @@ A local/offline, one-client-at-a-time organizer for Indian tax working papers ba
 
 ## Use it for another client
 
-For a desktop window, install the dependencies as below, then run `python tax_workpaper_gui.py`. Choose one client input folder, output workbook path, client label and periods in the window, then click **Generate workpaper**. The window shows progress and a shortcut to the output folder. Tkinter is included with many Python installers; on Linux install the OS package that provides `python3-tk` if it is missing. If the GUI cannot start, use the CLI instructions below.
+For a desktop window, install the dependencies as below, then run `python tax_workpaper_gui.py`. Select the calculation workbook, one or more G&L Expanded workbooks, one or more ByStatus workbooks, and one or more PDFs individually—no input folder selection is required. Choose an output workbook path, client label and periods, then click **Generate workpaper**. The window shows progress and a shortcut to the output folder. Only the selected files are staged temporarily for the run. Tkinter is included with many Python installers; on Linux install the OS package that provides `python3-tk` if it is missing. If the GUI cannot start, use the CLI instructions below.
 
 1. Install Python 3.10+ on the machine.
 2. Put **only one client’s** PDFs and Excel exports in a separate local folder. Supported Excel layouts are: a calculation workbook with `FA VALUATION`, `G&L`, `dividend`, and `exchangerate` tabs; one or more `G&L_Expanded` exports; and one or more `Sellable`/ByStatus exports. PDF extraction supports the supplied E*TRADE cash activity layout.
@@ -36,7 +36,7 @@ The browser `index.html` is a separate manual-entry organizer. Its browser stora
 - Raw G&L, PDF activity, ByStatus lots, source INR G&L, FA, and income records.
 - Period-filtered capital gains/other-income work for the selected financial year and foreign-asset work for the selected calendar year.
 - Lot-level ByStatus comparison, PDF-to-G&L sale reconciliation, embedded-Excel FX lookup checks, formula arithmetic checks, and an Exceptions tab.
-- The existing calculation workbook’s market/FX-derived values are imported with provenance; the generator does not independently recreate every historical market price or certify the source rate series.
+- The output starts from the selected calculation workbook: its first three sheets (`FA VALUATION`, `G&L`, `dividend`), stock-wise price history, `exchangerate` tab, formulas and saved formula results are preserved. Import/reconciliation tabs are appended. The workbook is set to recalculate when opened in Excel/LibreOffice.
 
 ## Limitations and tax review
 

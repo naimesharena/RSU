@@ -8,7 +8,12 @@ from pathlib import Path
 from datetime import date, datetime
 import argparse
 import calendar
+import os
+import posixpath
 import re
+import tempfile
+import zipfile
+from xml.etree import ElementTree as ET
 from openpyxl import Workbook, load_workbook
 import pdfplumber
 from openpyxl.styles import Font, PatternFill, Alignment
@@ -45,16 +50,81 @@ def discover_sources(root):
         except Exception:
             continue
     return found
+
+def restore_formula_cached_values(source_path, output_path):
+    """Restore source workbook cached formula results after openpyxl saves appended sheets."""
+    main_ns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+    rel_ns='http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    pkg_ns='http://schemas.openxmlformats.org/package/2006/relationships'
+    ET.register_namespace('',main_ns); ET.register_namespace('r',rel_ns)
+    def sheet_parts(archive):
+        book=ET.fromstring(archive.read('xl/workbook.xml'))
+        rels=ET.fromstring(archive.read('xl/_rels/workbook.xml.rels'))
+        targets={e.attrib['Id']:e.attrib['Target'] for e in rels.findall(f'{{{pkg_ns}}}Relationship')}
+        result={}
+        for sh in book.find(f'{{{main_ns}}}sheets'):
+            rid=sh.attrib.get(f'{{{rel_ns}}}id')
+            target=targets.get(rid)
+            if target:
+                part=posixpath.normpath(posixpath.join('xl',target.lstrip('/')))
+                if target.startswith('/xl/'): part=target.lstrip('/')
+                result[sh.attrib['name']]=part
+        return result
+    tmp_path=Path(output_path).with_suffix('.cached.tmp.xlsx')
+    with zipfile.ZipFile(source_path,'r') as src, zipfile.ZipFile(output_path,'r') as generated:
+        src_parts=sheet_parts(src); out_parts=sheet_parts(generated)
+        cached={}
+        for name,src_part in src_parts.items():
+            out_part=out_parts.get(name)
+            if not out_part: continue
+            sr=ET.fromstring(src.read(src_part)); out_root=ET.fromstring(generated.read(out_part))
+            source_cells={c.attrib.get('r'):c for c in sr.iter(f'{{{main_ns}}}c')}
+            restored=0
+            for out_cell in out_root.iter(f'{{{main_ns}}}c'):
+                if out_cell.find(f'{{{main_ns}}}f') is None: continue
+                src_cell=source_cells.get(out_cell.attrib.get('r'))
+                if src_cell is None or src_cell.find(f'{{{main_ns}}}f') is None: continue
+                src_v=src_cell.find(f'{{{main_ns}}}v')
+                if src_v is None or src_v.text is None: continue
+                out_v=out_cell.find(f'{{{main_ns}}}v')
+                if out_v is None:
+                    out_v=ET.Element(f'{{{main_ns}}}v')
+                    formula=out_cell.find(f'{{{main_ns}}}f')
+                    out_cell.insert(list(out_cell).index(formula)+1,out_v)
+                out_v.text=src_v.text
+                if 't' in src_cell.attrib: out_cell.set('t',src_cell.attrib['t'])
+                else: out_cell.attrib.pop('t',None)
+                restored+=1
+            if restored:
+                cached[out_part]=ET.tostring(out_root,encoding='utf-8',xml_declaration=True)
+    with zipfile.ZipFile(output_path,'r') as generated, zipfile.ZipFile(tmp_path,'w',zipfile.ZIP_DEFLATED) as patched:
+        for info in generated.infolist():
+            patched.writestr(info,cached.get(info.filename,generated.read(info.filename)))
+    os.replace(tmp_path,output_path)
+
 SOURCES=discover_sources(ROOT)
 if len(SOURCES['Calculation workbook candidates'])>1:
     raise SystemExit('More than one calculation workbook was detected. Use a folder containing one client and one calculation workbook only.')
 SOURCES.pop('Calculation workbook candidates')
 if not SOURCES['Return calculation workbook']:
     raise SystemExit('Could not find the calculation workbook. It must contain sheets FA VALUATION, G&L, dividend, and exchangerate.')
+if not SOURCES['G&L workbooks']:
+    raise SystemExit('No selected G&L Expanded workbook was recognized (expected a G&L_Expanded sheet).')
+if not SOURCES['ByStatus workbooks']:
+    raise SystemExit('No selected ByStatus workbook was recognized (expected a Sellable sheet).')
+if not list(ROOT.rglob('*.pdf')):
+    raise SystemExit('No selected PDF statements were found.')
 
-wb = Workbook()
-intro = wb.active
-intro.title = 'Start here'
+calc_source_path=ROOT/SOURCES['Return calculation workbook']
+if OUT.resolve()==calc_source_path.resolve():
+    raise SystemExit('Choose a new output filename; do not overwrite the selected calculation workbook.')
+# Start from the user's calculation workbook so its first three sheets, stock-price tabs,
+# embedded exchangerate tab, formulas, and supporting data remain part of the deliverable.
+wb=load_workbook(calc_source_path,data_only=False)
+source_sheet_names=set(wb.sheetnames)
+generated_sheet_names=set()
+intro=wb.create_sheet('Start here',min(3,len(wb.worksheets)))
+generated_sheet_names.add('Start here')
 intro.append([f'Income-tax return working papers — {CLIENT_LABEL} — review copy'])
 intro.append(['Generated locally from one client folder. This is not an ITR, tax opinion, or filing-ready computation.'])
 intro.append([f'Period separation: capital gains / other income use {FY_LABEL} ({FY_BEGIN:%d %b %Y}–{FY_END:%d %b %Y}); Schedule FA assets use {CY_LABEL} ({CY_BEGIN:%d %b %Y}–{CY_END:%d %b %Y}).'])
@@ -70,7 +140,10 @@ intro.append(['Privacy', 'Output is saved locally; source files are not uploaded
 
 
 def sheet(name, headers):
-    s = wb.create_sheet(name)
+    if name in wb.sheetnames:
+        raise SystemExit(f'Output sheet name already exists in selected calculation workbook: {name}')
+    s=wb.create_sheet(name)
+    generated_sheet_names.add(name)
     s.append(headers)
     return s
 
@@ -423,6 +496,7 @@ for i in issues: ex.append(i)
 
 # readable styling, filters, panes and column sizing
 for ws in wb.worksheets:
+    if ws.title not in generated_sheet_names: continue
     ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
     for c in ws[1]:
         c.font=Font(bold=True,color='FFFFFF'); c.fill=PatternFill('solid',fgColor='176B50'); c.alignment=Alignment(wrap_text=True,vertical='center')
@@ -436,5 +510,10 @@ for ws in wb.worksheets:
             if isinstance(cell.value,(date,datetime)): cell.number_format='dd-mmm-yyyy'
 intro.column_dimensions['A'].width=72; intro.column_dimensions['B'].width=90
 OUT.parent.mkdir(parents=True,exist_ok=True)
+# openpyxl preserves the formulas but cannot write their cached displayed results; request recalc in Excel/LibreOffice.
+wb.calculation.fullCalcOnLoad=True
+wb.calculation.forceFullCalc=True
+wb.calculation.calcMode='auto'
 wb.save(OUT)
+restore_formula_cached_values(calc_source_path,OUT)
 print(f'Created {OUT.name}: {len(all_gains)} sale lots, {fa.max_row-1} FA rows, {income.max_row-1} income rows, {len(issues)} review flags')

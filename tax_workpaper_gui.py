@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Small local desktop GUI for generating one client's tax workpaper."""
+"""Local desktop GUI: select source files (not a folder) and build one client's workpaper."""
 from pathlib import Path
 import os
 import queue
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -16,38 +18,53 @@ class WorkpaperGUI:
     def __init__(self, root):
         self.root = root
         self.root.title('India Tax Workpaper Builder')
-        self.root.geometry('760x610')
-        self.root.minsize(660, 540)
+        self.root.geometry('850x770')
+        self.root.minsize(720, 680)
         self.messages = queue.Queue()
         self.result_path = None
+        self.temp_workspace = None
+        self.file_lists = {}
 
-        outer = ttk.Frame(root, padding=20)
+        outer = ttk.Frame(root, padding=18)
         outer.pack(fill='both', expand=True)
         ttk.Label(outer, text='India Tax Workpaper Builder', font=('TkDefaultFont', 18, 'bold')).pack(anchor='w')
-        ttk.Label(outer, text='Runs locally. Select one client’s supported PDFs and Excel exports; source files are not uploaded.', wraplength=700).pack(anchor='w', pady=(4, 16))
+        ttk.Label(outer, text='Select source files for one client. Processing is local; source documents are not uploaded.', wraplength=800).pack(anchor='w', pady=(4, 12))
+
+        self.calc_file = tk.StringVar()
+        calc_row = ttk.Frame(outer)
+        calc_row.pack(fill='x', pady=4)
+        ttk.Label(calc_row, text='Calculation workbook (required)', width=32).pack(side='left', anchor='w')
+        ttk.Entry(calc_row, textvariable=self.calc_file).pack(side='left', fill='x', expand=True, padx=8)
+        ttk.Button(calc_row, text='Select file…', command=self.choose_calculation).pack(side='right')
+
+        self._file_group(outer, 'G&L Expanded workbooks (select one or more)', 'gains', [('Excel workbooks','*.xlsx')])
+        self._file_group(outer, 'ByStatus holdings workbooks (select one or more)', 'holdings', [('Excel workbooks','*.xlsx')])
+        self._file_group(outer, 'Broker PDF statements (select one or more)', 'pdfs', [('PDF files','*.pdf')])
 
         form = ttk.Frame(outer)
-        form.pack(fill='x')
-        self.input_dir = tk.StringVar()
-        self.output_file = tk.StringVar()
+        form.pack(fill='x', pady=(8, 2))
         self.client_label = tk.StringVar(value='Client')
         self.fy_start = tk.StringVar(value='2025')
         self.fa_year = tk.StringVar(value='2025')
-        self._path_row(form, 0, 'Client input folder', self.input_dir, self.choose_input)
-        self._path_row(form, 1, 'Output workbook', self.output_file, self.choose_output)
-        ttk.Label(form, text='Neutral client label').grid(row=2, column=0, sticky='w', pady=7)
-        ttk.Entry(form, textvariable=self.client_label).grid(row=2, column=1, sticky='ew', padx=(10, 10), pady=7)
-        ttk.Label(form, text='Financial-year start').grid(row=3, column=0, sticky='w', pady=7)
-        ttk.Entry(form, textvariable=self.fy_start, width=12).grid(row=3, column=1, sticky='w', padx=(10, 0), pady=7)
-        ttk.Label(form, text='FA calendar year').grid(row=4, column=0, sticky='w', pady=7)
-        ttk.Entry(form, textvariable=self.fa_year, width=12).grid(row=4, column=1, sticky='w', padx=(10, 0), pady=7)
+        ttk.Label(form, text='Neutral client label').grid(row=0, column=0, sticky='w', pady=5)
+        ttk.Entry(form, textvariable=self.client_label).grid(row=0, column=1, sticky='ew', padx=8, pady=5)
+        ttk.Label(form, text='FY start year').grid(row=1, column=0, sticky='w', pady=5)
+        ttk.Entry(form, textvariable=self.fy_start, width=10).grid(row=1, column=1, sticky='w', padx=8, pady=5)
+        ttk.Label(form, text='FA calendar year').grid(row=1, column=2, sticky='w', padx=(14, 0), pady=5)
+        ttk.Entry(form, textvariable=self.fa_year, width=10).grid(row=1, column=3, sticky='w', padx=8, pady=5)
         form.columnconfigure(1, weight=1)
 
-        ttk.Label(outer, text='Supported inputs: one calculation workbook (FA VALUATION, G&L, dividend, exchangerate), G&L_Expanded files, ByStatus Sellable workbooks, and E*TRADE cash-activity PDFs.', wraplength=700).pack(anchor='w', pady=(12, 8))
-        ttk.Label(outer, text='Use a separate input folder and output workbook for each person. Avoid PANs or sensitive identifiers in the label. This creates a review workbook, not a filed tax return.', wraplength=700, foreground='#8a4b08').pack(anchor='w', pady=(0, 14))
+        output_row = ttk.Frame(outer)
+        output_row.pack(fill='x', pady=5)
+        self.output_file = tk.StringVar()
+        ttk.Label(output_row, text='Save workpaper as', width=32).pack(side='left')
+        ttk.Entry(output_row, textvariable=self.output_file).pack(side='left', fill='x', expand=True, padx=8)
+        ttk.Button(output_row, text='Choose output…', command=self.choose_output).pack(side='right')
+
+        ttk.Label(outer, text='The calculation workbook must contain FA VALUATION, G&L, dividend, exchangerate and stock-price tabs. The PDF reader supports the supplied E*TRADE cash-activity layout. Review all imported lines and exceptions.', wraplength=800).pack(anchor='w', pady=(6, 10))
 
         buttons = ttk.Frame(outer)
-        buttons.pack(fill='x', pady=(0, 10))
+        buttons.pack(fill='x', pady=(0, 8))
         self.generate_button = ttk.Button(buttons, text='Generate workpaper', command=self.generate)
         self.generate_button.pack(side='left')
         self.open_button = ttk.Button(buttons, text='Open output folder', command=self.open_output_folder, state='disabled')
@@ -55,35 +72,48 @@ class WorkpaperGUI:
         self.status = tk.StringVar(value='Ready')
         ttk.Label(buttons, textvariable=self.status).pack(side='right')
 
-        log_frame = ttk.LabelFrame(outer, text='Progress and review messages', padding=8)
+        log_frame = ttk.LabelFrame(outer, text='Progress and review messages', padding=6)
         log_frame.pack(fill='both', expand=True)
-        self.log = tk.Text(log_frame, height=14, wrap='word', state='disabled')
+        self.log = tk.Text(log_frame, height=7, wrap='word', state='disabled')
         scroll = ttk.Scrollbar(log_frame, orient='vertical', command=self.log.yview)
         self.log.configure(yscrollcommand=scroll.set)
         self.log.pack(side='left', fill='both', expand=True)
         scroll.pack(side='right', fill='y')
-        self._write('Choose one client folder and an output path, then select Generate workpaper.')
+        self._write('Choose a calculation workbook, then add any matching G&L, ByStatus and PDF source files.')
         self.root.after(100, self.poll_messages)
 
-    def _path_row(self, parent, row, label, variable, command):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky='w', pady=7)
-        ttk.Entry(parent, textvariable=variable).grid(row=row, column=1, sticky='ew', padx=(10, 8), pady=7)
-        ttk.Button(parent, text='Browse…', command=command).grid(row=row, column=2, pady=7)
+    def _file_group(self, parent, title, key, filetypes):
+        box = ttk.LabelFrame(parent, text=title, padding=6)
+        box.pack(fill='x', pady=4)
+        listing = tk.Listbox(box, height=2, selectmode='extended', exportselection=False)
+        listing.pack(side='left', fill='x', expand=True)
+        controls = ttk.Frame(box)
+        controls.pack(side='right', padx=(8, 0))
+        ttk.Button(controls, text='Add files…', command=lambda: self.add_files(key, filetypes)).pack(fill='x', pady=2)
+        ttk.Button(controls, text='Remove selected', command=lambda: self.remove_files(key)).pack(fill='x', pady=2)
+        self.file_lists[key] = (listing, [])
 
-    def choose_input(self):
-        path = filedialog.askdirectory(title='Choose one client’s source-file folder')
-        if path:
-            self.input_dir.set(path)
-            if not self.output_file.get():
-                self.output_file.set(str(Path(path) / 'income_tax_return_working.xlsx'))
+    def choose_calculation(self):
+        path = filedialog.askopenfilename(title='Select the calculation workbook', filetypes=[('Excel workbooks','*.xlsx'),('All files','*.*')])
+        if path: self.calc_file.set(path)
+
+    def add_files(self, key, filetypes):
+        paths = filedialog.askopenfilenames(title='Select source files', filetypes=filetypes + [('All files','*.*')])
+        listing, selected = self.file_lists[key]
+        for path in paths:
+            if path not in selected:
+                selected.append(path)
+                listing.insert('end', Path(path).name)
+
+    def remove_files(self, key):
+        listing, selected = self.file_lists[key]
+        for idx in reversed(listing.curselection()):
+            listing.delete(idx)
+            del selected[idx]
 
     def choose_output(self):
-        initial = self.input_dir.get() or str(Path.home())
-        path = filedialog.asksaveasfilename(title='Save client workpaper', initialdir=initial,
-              initialfile='income_tax_return_working.xlsx', defaultextension='.xlsx',
-              filetypes=[('Excel workbook','*.xlsx')])
-        if path:
-            self.output_file.set(path)
+        path = filedialog.asksaveasfilename(title='Save generated tax workpaper', initialfile='income_tax_return_working.xlsx', defaultextension='.xlsx', filetypes=[('Excel workbook','*.xlsx')])
+        if path: self.output_file.set(path)
 
     def _write(self, text):
         self.log.configure(state='normal')
@@ -91,83 +121,108 @@ class WorkpaperGUI:
         self.log.see('end')
         self.log.configure(state='disabled')
 
-    def generate(self):
-        folder = Path(self.input_dir.get()).expanduser()
-        output = Path(self.output_file.get()).expanduser()
-        label = self.client_label.get().strip() or 'Client'
-        try:
-            fy = int(self.fy_start.get().strip())
-            fa_year = int(self.fa_year.get().strip())
-            if not 1900 <= fy <= 2200 or not 1900 <= fa_year <= 2200:
-                raise ValueError
-        except ValueError:
-            messagebox.showerror('Check years', 'Enter four-digit years for both periods.')
-            return
-        if not folder.is_dir():
-            messagebox.showerror('Choose input folder', 'Select an existing folder containing this client’s source files.')
-            return
-        if output.suffix.lower() != '.xlsx':
-            messagebox.showerror('Choose output file', 'The output filename must end in .xlsx.')
-            return
-        if output.exists() and not messagebox.askyesno('Replace file?', f'{output.name} already exists. Replace it?'):
-            return
-        command = [sys.executable, str(GENERATOR), '--input-dir', str(folder.resolve()), '--output', str(output.resolve()),
-                   '--client-label', label, '--financial-year-start', str(fy), '--fa-calendar-year', str(fa_year)]
-        self.generate_button.configure(state='disabled')
-        self.open_button.configure(state='disabled')
-        self.status.set('Working…')
-        self._write(f'Running for label “{label}” with input folder: {folder}')
-        threading.Thread(target=self._run, args=(command, output.resolve()), daemon=True).start()
+    def _stage_selected_files(self):
+        """Copy only the user-selected files to a temporary folder used for this one run."""
+        temp = tempfile.TemporaryDirectory(prefix='tax-workpaper-')
+        stage = Path(temp.name)
+        selected = [('calculation',self.calc_file.get())]
+        for key, role in (('gains','gl'),('holdings','bystatus'),('pdfs','pdf')):
+            selected.extend((role,p) for p in self.file_lists[key][1])
+        used=set()
+        for role, raw_path in selected:
+            if not raw_path: continue
+            src=Path(raw_path).expanduser().resolve()
+            if not src.is_file():
+                temp.cleanup()
+                raise FileNotFoundError(f'Selected source file no longer exists: {src.name}')
+            name=src.name
+            target=stage/name
+            if name.lower() in used:
+                target=stage/f'{role}-{name}'
+                suffix=2
+                while target.name.lower() in used:
+                    target=stage/f'{role}-{suffix}-{name}'; suffix+=1
+            used.add(target.name.lower())
+            shutil.copy2(src,target)
+        return temp, stage
 
-    def _run(self, command, output):
+    def generate(self):
+        if not self.calc_file.get():
+            messagebox.showerror('Select calculation workbook','Choose the calculation workbook that contains FA VALUATION, G&L, dividend, exchangerate and stock-price sheets.')
+            return
+        missing=[label for key,label in (('gains','G&L Expanded workbook'),('holdings','ByStatus holdings workbook'),('pdfs','broker PDF statement')) if not self.file_lists[key][1]]
+        if missing:
+            messagebox.showerror('Select all source types','Add at least one '+', '.join(missing)+' before generating the workpaper.')
+            return
+        output=Path(self.output_file.get()).expanduser() if self.output_file.get() else None
+        if output is None or output.suffix.lower()!='.xlsx':
+            messagebox.showerror('Choose output file','Choose where to save the .xlsx workpaper.')
+            return
+        label=self.client_label.get().strip() or 'Client'
         try:
-            process = subprocess.Popen(command, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, encoding='utf-8', errors='replace')
-            for line in process.stdout:
-                self.messages.put(('log', line.rstrip()))
-            code = process.wait()
-            self.messages.put(('done', (code, output)))
+            fy=int(self.fy_start.get().strip()); fa_year=int(self.fa_year.get().strip())
+            if not 1900<=fy<=2200 or not 1900<=fa_year<=2200: raise ValueError
+        except ValueError:
+            messagebox.showerror('Check years','Enter four-digit years for both periods.')
+            return
+        if output.exists() and not messagebox.askyesno('Replace file?',f'{output.name} already exists. Replace it?'):
+            return
+        try:
+            self.temp_workspace,stage=self._stage_selected_files()
         except Exception as exc:
-            self.messages.put(('failed', str(exc)))
+            messagebox.showerror('Could not stage files',str(exc)); return
+        command=[sys.executable,str(GENERATOR),'--input-dir',str(stage),'--output',str(output.resolve()),'--client-label',label,'--financial-year-start',str(fy),'--fa-calendar-year',str(fa_year)]
+        self.generate_button.configure(state='disabled'); self.open_button.configure(state='disabled')
+        self.status.set('Working…')
+        self._write(f'Processing {len(list(stage.iterdir()))} selected file(s) for “{label}”.')
+        threading.Thread(target=self._run,args=(command,output.resolve(),self.temp_workspace),daemon=True).start()
+
+    def _run(self,command,output,temp_workspace):
+        try:
+            process=subprocess.Popen(command,cwd=HERE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace')
+            for line in process.stdout: self.messages.put(('log',line.rstrip()))
+            code=process.wait()
+            self.messages.put(('done',(code,output,temp_workspace)))
+        except Exception as exc:
+            temp_workspace.cleanup()
+            self.messages.put(('failed',str(exc)))
 
     def poll_messages(self):
         try:
             while True:
-                kind, value = self.messages.get_nowait()
-                if kind == 'log': self._write(value)
-                elif kind == 'done':
-                    code, output = value
+                kind,value=self.messages.get_nowait()
+                if kind=='log': self._write(value)
+                elif kind=='done':
+                    code,output,temp_workspace=value
+                    temp_workspace.cleanup(); self.temp_workspace=None
                     self.generate_button.configure(state='normal')
-                    if code == 0 and output.exists():
-                        self.result_path = output
-                        self.status.set('Finished — review Exceptions and Formula audit')
+                    if code==0 and output.exists():
+                        self.result_path=output; self.status.set('Finished — inspect Exceptions and Formula audit')
                         self.open_button.configure(state='normal')
                         self._write(f'Created: {output}')
-                        messagebox.showinfo('Workpaper generated', f'Created workbook:\n{output}\n\nReview the Exceptions and Formula audit tabs before using any figures.')
+                        messagebox.showinfo('Workpaper generated',f'Created workbook:\n{output}\n\nReview Exceptions and Formula audit before relying on any figures.')
                     else:
                         self.status.set('Generation failed')
-                        self._write('Generation failed. Check the messages above and confirm the supported source files are present.')
-                        messagebox.showerror('Could not generate', 'The generator returned an error. Review the progress messages and verify the source file layouts.')
-                elif kind == 'failed':
-                    self.generate_button.configure(state='normal')
-                    self.status.set('Generation failed')
-                    self._write(value)
-                    messagebox.showerror('Could not start generator', value)
+                        self._write('Generation failed. Review the messages and confirm the selected file layouts.')
+                        messagebox.showerror('Could not generate','Review the progress messages and verify that the selected calculation workbook and exports are supported.')
+                elif kind=='failed':
+                    self.generate_button.configure(state='normal'); self.status.set('Generation failed')
+                    self._write(value); messagebox.showerror('Could not start generator',value)
         except queue.Empty:
             pass
-        self.root.after(100, self.poll_messages)
+        self.root.after(100,self.poll_messages)
 
     def open_output_folder(self):
         if not self.result_path: return
-        folder = self.result_path.parent
+        folder=self.result_path.parent
         try:
             if sys.platform.startswith('win'): os.startfile(folder)
-            elif sys.platform == 'darwin': subprocess.Popen(['open', str(folder)])
-            else: subprocess.Popen(['xdg-open', str(folder)])
+            elif sys.platform=='darwin': subprocess.Popen(['open',str(folder)])
+            else: subprocess.Popen(['xdg-open',str(folder)])
         except Exception as exc:
-            messagebox.showerror('Could not open folder', str(exc))
+            messagebox.showerror('Could not open folder',str(exc))
 
-if __name__ == '__main__':
-    root = tk.Tk()
+if __name__=='__main__':
+    root=tk.Tk()
     WorkpaperGUI(root)
     root.mainloop()
