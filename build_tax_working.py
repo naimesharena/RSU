@@ -194,6 +194,34 @@ for r in fa.iter_rows(min_row=2,values_only=True):
     if isinstance(acquired,date) and acquired<=date(2025,12,31) and (not isinstance(sold,date) or sold>=date(2025,1,1)):
         fa_cy.append([r[0],acquired,r[2],sold,r[10],f'{r[11]} / {r[12]}','Potential CY2025 holding; validate holding dates and peak/closing share counts.','This is a raw lot-level input, not a completed Schedule FA amount.'])
 
+# Import Sellable lots from both ByStatus workbooks as an independent holdings/lot cross-check.
+bystatus=sheet('ByStatus holdings source',['Ticker','Record type','Plan type','Acquisition date','Sellable quantity','Expected gain/loss USD','Broker tax status','Estimated market value USD','Grant number','Grant date','Net shares','Est cost basis/share USD','Source workbook','Source sheet','As-of caveat'])
+bystatus_records=[]
+for fname in (SOURCES['AMD holdings'],SOURCES['QCOM holdings']):
+    path=ROOT/fname
+    if not path.exists(): continue
+    book=load_workbook(path,data_only=True,read_only=True)
+    if 'Sellable' not in book.sheetnames: continue
+    ws=book['Sellable']; header=[str(c or '').strip() for c in next(ws.iter_rows(values_only=True))]
+    for row in ws.iter_rows(min_row=2,values_only=True):
+        symbol=value(row,header,'Symbol'); qty=value(row,header,'Sellable Qty.')
+        if not symbol or not isinstance(qty,(int,float)): continue
+        rec=[symbol,value(row,header,'Record Type'),value(row,header,'Plan Type'),dt(value(row,header,'Date Acquired')),qty,value(row,header,'Expected Gain/Loss'),value(row,header,'Tax Status'),value(row,header,'Est. Market Value'),value(row,header,'Grant Number'),dt(value(row,header,'Grant Date')),value(row,header,'Net Shares'),value(row,header,'Est. Cost Basis (per share):'),fname,'Sellable','Statement/export as-of date is not present in workbook; use only for lot-level cross-check, not CY2025 values.']
+        bystatus.append(rec); bystatus_records.append(rec)
+
+holdrec=sheet('Holdings reconciliation',['Ticker','Acquisition date','Qty in ByStatus','Qty in FA source row','Match status','ByStatus source','Review note'])
+used_fa=set()
+fa_records=list(fa.iter_rows(min_row=2,values_only=True))
+for rec in bystatus_records:
+    ticker,acq,qty=rec[0],rec[3],rec[4]
+    hit=None
+    for idx,frow in enumerate(fa_records):
+        if idx in used_fa: continue
+        if frow[0]==ticker and dt(frow[1])==acq and isinstance(frow[2],(int,float)) and abs(frow[2]-qty)<0.0001:
+            hit=idx;used_fa.add(idx);break
+    status='MATCHED LOT' if hit is not None else 'NO EXACT FA LOT MATCH — review dates/lot mapping'
+    holdrec.append([ticker,acq,qty,fa_records[hit][2] if hit is not None else None,status,rec[12],'Quantity/date comparison only. ByStatus as-of date is unknown, so it does not prove holdings as of CY2025.'])
+
 periods=sheet('Period basis',['Workstream','Tax/reporting period in this workbook','Cut-off','Treatment'])
 periods.append(['Capital gains and other income','FY 2025-26','01-Apr-2025 to 31-Mar-2026','Filter transfers/income by the relevant accrual/receipt/transfer dates and retain source evidence.'])
 periods.append(['Foreign assets — Schedule FA working','Calendar year 2025','01-Jan-2025 to 31-Dec-2025','Track assets held at any time during CY2025 and obtain initial/peak/closing data and ownership fields; this tab is not the filing schedule.'])
@@ -323,6 +351,9 @@ if source_path.exists():
                 expected=rate_on_or_before(preceding_month_end(row[17].date()))[1]
                 if expected is not None: fa_fx_checks.append(abs(row[18]-expected)<0.00001)
         audit.append(['FA embedded FX','Acquisition / peak-date / CY closing lookup values vs exchangerate tab',f'{sum(fa_fx_checks)}/{len(fa_fx_checks)} populated FX values match the embedded table','FA lookups also use the workbook rate table. The audit found a separate peak-date window problem; matching FX does not validate the share quantity/valuation dates.'])
+    matched_lots=sum(1 for row in holdrec.iter_rows(min_row=2,values_only=True) if row[4]=='MATCHED LOT')
+    total_lots=holdrec.max_row-1
+    audit.append(['ByStatus lots','Ticker + acquisition date + share quantity compared to FA workbook lots',f'{matched_lots}/{total_lots} ByStatus lots match','The ByStatus export has no as-of date, so this validates lot identity only; it is not evidence of CY2025 holdings/value.'])
     audit.append(['Income-tax FX','Statutory conversion method','NOT CERTIFIED','Rule 115 specified dates vary by income type. The workbook uses prior-month FX broadly; review capital-gain, salary/perquisite, dividend and bank-interest conversions separately with a CA and authoritative SBI TT buying-rate evidence.'])
 
 # Summary is deliberately descriptive, without asserting final taxable amount or tax due.
