@@ -7,7 +7,7 @@ A local/offline, one-client-at-a-time organizer for Indian tax working papers ba
 For a desktop window, install the dependencies as below, then run `python tax_workpaper_gui.py`. Select the calculation workbook, one or more G&L Expanded workbooks, one or more ByStatus workbooks, and one or more PDFs individually—no input folder selection is required. Choose an output workbook path, client label and periods, then click **Generate workpaper**. The window shows progress and a shortcut to the output folder. Only the selected files are staged temporarily for the run. Tkinter is included with many Python installers; on Linux install the OS package that provides `python3-tk` if it is missing. If the GUI cannot start, use the CLI instructions below.
 
 1. Install Python 3.10+ on the machine.
-2. Put **only one client’s** PDFs and Excel exports in a separate local folder. Supported Excel layouts are: a calculation workbook with `FA VALUATION`, `G&L`, `dividend`, and `exchangerate` tabs; one or more `G&L_Expanded` exports; and one or more `Sellable`/ByStatus exports. PDF extraction supports the supplied E*TRADE cash activity layout.
+2. Select one client’s files individually in the desktop window. Supported inputs are a calculation workbook with stock-price histories and optional FA/G&L/dividend sheets, one or more `G&L_Expanded` exports, one or more `Sellable`/ByStatus exports, and supported E*TRADE text-based PDF statements. An optional separate INR workbook is available through the CLI.
 3. From this project directory, install dependencies once:
 
 ```sh
@@ -16,18 +16,20 @@ python3 -m venv .venv
 pip install -r requirements.txt
 ```
 
-4. Generate that client’s workpaper, changing folder, neutral label and year parameters as needed:
+4. Or run the generator directly, passing individual file paths (repeat paths after each multi-file option):
 
 ```sh
 python build_tax_working.py \
-  --input-dir client-data/client-001 \
+  --stock-workbook client-data/client-001/calculation.xlsx \
+  --inr-workbook client-data/client-001/inr.xlsx \
+  --gl client-data/client-001/GL.xlsx \
+  --bystatus client-data/client-001/holdings.xlsx \
+  --pdf client-data/client-001/statement.pdf \
   --output workpapers/client-001.xlsx \
-  --client-label "Client 001" \
-  --financial-year-start 2025 \
-  --fa-calendar-year 2025
+  --client-label "Client 001" --fy-start 2025 --fa-year 2025
 ```
 
-`--financial-year-start 2025` means 1 Apr 2025–31 Mar 2026. `--fa-calendar-year 2025` means 1 Jan–31 Dec 2025. The default periods are those same years. These arguments filter the workpaper; they do not rewrite fixed dates embedded in a source Excel workbook. Use a calculation workbook built for the selected period and review any source-cutoff mismatch reported on the Exceptions tab. Keep each client’s source folder and output separate; use a neutral label, not a PAN or other sensitive identifier. The generated workbook retains file/sheet/page provenance and flags unmatched or uncertain rows.
+Omit `--inr-workbook` to use the embedded FX table. `--fy-start 2025` means capital gains for 1 Apr 2025–31 Mar 2026; Schedule FA defaults to calendar year 2025 (1 Jan–31 Dec), while AL declaration shares/cost are measured at FY end, 31 Mar 2026. The GUI updates the FA year with FY start by default; the year fields can be changed. Optional `--price-sheets AMD QCOM` and `--fx-sheet exchangerate` select exact sheets; omit them for header-based detection. The GUI exposes these sheet selections. Use a neutral label, not a PAN or other sensitive identifier. Inputs are staged temporarily by the GUI; generated workbooks retain source references and flag review items.
 
 The browser `index.html` is a separate manual-entry organizer. Its browser storage is not separated by client, so do **not** use one browser profile to retain multiple clients’ records. For separate people, use a distinct local input folder and generated file for each run.
 
@@ -36,12 +38,13 @@ The browser `index.html` is a separate manual-entry organizer. Its browser stora
 - Raw G&L, PDF activity, ByStatus lots, source INR G&L, FA, and income records.
 - Period-filtered capital gains/other-income work for the selected financial year and foreign-asset work for the selected calendar year.
 - Lot-level ByStatus comparison, PDF-to-G&L sale reconciliation, embedded-Excel FX lookup checks, formula arithmetic checks, and an Exceptions tab.
-- The output starts from the selected calculation workbook: its first three sheets (`FA VALUATION`, `G&L`, `dividend`), stock-wise price history, `exchangerate` tab, formulas and saved formula results are preserved. Import/reconciliation tabs are appended. The workbook is set to recalculate when opened in Excel/LibreOffice.
+- The workbook is newly built; no source calculation sheet is copied into it. Selected source formula/cached values are compared with a subset of independent recalculations in a Formula Validation tab. This audit is partial and does not imply tax-method validation.
 
 ## Limitations and tax review
 
-- The PDF parser is designed for the supplied E*TRADE cash-activity pages. Verify every extracted line against its cited page; different layouts, encrypted files, scans, and image-only pages may not parse.
-- G&L/ByStatus matching is not a complete lot-accounting engine. It does not reliably handle every corporate action, partial sale, duplicate row or missing acquisition record.
+- The PDF parser is designed for the supplied E*TRADE cash-activity pages. Verify every extracted line against its cited page. Scanned/image-only files may not parse reliably; OCR support is not validated.
+- The FA valuation formulas are implemented independently from stock-specific daily close sheets and the exchange-rate table, including prior-month-end acquisition/sale/peak FX lookups, the CY closing-date rules, peak price date window, closing shares, and FY-end AL shares/cost. The included sample workbook was compared row-by-row for 21 source FA lot rows and the requested numeric fields matched its cached values. This is a sample-specific logic check, not universal validation.
+- G&L transaction/basis/proceeds data comes from the selected G&L_Expanded exports; this tool adds INR conversion using the exchange-rate lookup and does not rebuild source USD basis. Lot linking and ByStatus matching remain reviewable and are not a complete corporate-action or partial-sale engine.
 - It reads FX data from the provided calculation workbook’s `exchangerate` sheet. It does not fetch exchange rates from a government or bank service. Formula agreement with that sheet is not proof that the data source/date is legally appropriate.
 - Formula audits test arithmetic and selected workbook lookup mechanics; they do not certify treatment under the applicable Income-tax Act/Rules, classification, residency, cost basis, foreign tax credit, or return schedules.
 - Peak/closing foreign-asset amounts, ownership and reporting fields must be reconciled to the correct period and statements. Schedule FA working is not the final Schedule FA form.

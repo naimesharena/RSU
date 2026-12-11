@@ -10,6 +10,7 @@ import tempfile
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from openpyxl import load_workbook
 
 HERE = Path(__file__).resolve().parent
 GENERATOR = HERE / 'build_tax_working.py'
@@ -31,11 +32,27 @@ class WorkpaperGUI:
         ttk.Label(outer, text='Select source files for one client. Processing is local; source documents are not uploaded.', wraplength=800).pack(anchor='w', pady=(4, 12))
 
         self.calc_file = tk.StringVar()
+        self.fx_file = tk.StringVar()
+        self.fx_sheet = tk.StringVar(value='Auto detect')
         calc_row = ttk.Frame(outer)
         calc_row.pack(fill='x', pady=4)
         ttk.Label(calc_row, text='Calculation workbook (required)', width=32).pack(side='left', anchor='w')
         ttk.Entry(calc_row, textvariable=self.calc_file).pack(side='left', fill='x', expand=True, padx=8)
         ttk.Button(calc_row, text='Select file…', command=self.choose_calculation).pack(side='right')
+
+        fx_row = ttk.Frame(outer)
+        fx_row.pack(fill='x', pady=4)
+        ttk.Label(fx_row, text='Optional INR/rate workbook', width=32).pack(side='left')
+        ttk.Entry(fx_row, textvariable=self.fx_file).pack(side='left', fill='x', expand=True, padx=8)
+        ttk.Button(fx_row, text='Select file…', command=self.choose_fx).pack(side='right')
+
+        ttk.Label(outer, text='Select stock price sheets (multi-select); leave empty to auto-detect. FX sheet selection applies to the INR workbook, or the calculation workbook if none is selected.').pack(anchor='w', pady=(5, 2))
+        self.price_sheet_list = tk.Listbox(outer, height=3, selectmode='extended', exportselection=False)
+        self.price_sheet_list.pack(fill='x', pady=(0, 3))
+        fx_sheet_row=ttk.Frame(outer); fx_sheet_row.pack(fill='x', pady=(0, 4))
+        ttk.Label(fx_sheet_row,text='Exchange-rate sheet').pack(side='left')
+        self.fx_sheet_combo=ttk.Combobox(fx_sheet_row,textvariable=self.fx_sheet,state='readonly',values=['Auto detect'],width=40)
+        self.fx_sheet_combo.pack(side='left',padx=8)
 
         self._file_group(outer, 'G&L Expanded workbooks (select one or more)', 'gains', [('Excel workbooks','*.xlsx')])
         self._file_group(outer, 'ByStatus holdings workbooks (select one or more)', 'holdings', [('Excel workbooks','*.xlsx')])
@@ -46,12 +63,15 @@ class WorkpaperGUI:
         self.client_label = tk.StringVar(value='Client')
         self.fy_start = tk.StringVar(value='2025')
         self.fa_year = tk.StringVar(value='2025')
+        self.auto_fa_year = tk.BooleanVar(value=True)
+        self.fy_start.trace_add('write', self.sync_fa_year)
         ttk.Label(form, text='Neutral client label').grid(row=0, column=0, sticky='w', pady=5)
         ttk.Entry(form, textvariable=self.client_label).grid(row=0, column=1, sticky='ew', padx=8, pady=5)
         ttk.Label(form, text='FY start year').grid(row=1, column=0, sticky='w', pady=5)
         ttk.Entry(form, textvariable=self.fy_start, width=10).grid(row=1, column=1, sticky='w', padx=8, pady=5)
-        ttk.Label(form, text='FA calendar year').grid(row=1, column=2, sticky='w', padx=(14, 0), pady=5)
+        ttk.Label(form, text='Schedule FA calendar year').grid(row=1, column=2, sticky='w', padx=(14, 0), pady=5)
         ttk.Entry(form, textvariable=self.fa_year, width=10).grid(row=1, column=3, sticky='w', padx=8, pady=5)
+        ttk.Checkbutton(form,text='Auto-set FA calendar year to FY start year',variable=self.auto_fa_year).grid(row=2,column=1,columnspan=3,sticky='w',padx=8,pady=3)
         form.columnconfigure(1, weight=1)
 
         output_row = ttk.Frame(outer)
@@ -61,7 +81,7 @@ class WorkpaperGUI:
         ttk.Entry(output_row, textvariable=self.output_file).pack(side='left', fill='x', expand=True, padx=8)
         ttk.Button(output_row, text='Choose output…', command=self.choose_output).pack(side='right')
 
-        ttk.Label(outer, text='The calculation workbook must contain FA VALUATION, G&L, dividend, exchangerate and stock-price tabs. The PDF reader supports the supplied E*TRADE cash-activity layout. Review all imported lines and exceptions.', wraplength=800).pack(anchor='w', pady=(6, 10))
+        ttk.Label(outer, text='FY start year 2025 means gains from 1-Apr-2025 to 31-Mar-2026; FA defaults to calendar year 2025 (1-Jan to 31-Dec), and AL declaration uses the FY-end date. Select exact price/FX sheets above when needed. The PDF reader supports the supplied E*TRADE cash-activity layout. Review all imported lines and exceptions.', wraplength=800).pack(anchor='w', pady=(6, 10))
 
         buttons = ttk.Frame(outer)
         buttons.pack(fill='x', pady=(0, 8))
@@ -95,7 +115,42 @@ class WorkpaperGUI:
 
     def choose_calculation(self):
         path = filedialog.askopenfilename(title='Select the calculation workbook', filetypes=[('Excel workbooks','*.xlsx'),('All files','*.*')])
-        if path: self.calc_file.set(path)
+        if path:
+            self.calc_file.set(path)
+            self.refresh_sheet_choices()
+
+    def choose_fx(self):
+        path = filedialog.askopenfilename(title='Select optional INR/rate workbook', filetypes=[('Excel workbooks','*.xlsx'),('All files','*.*')])
+        if path:
+            self.fx_file.set(path)
+            self.refresh_fx_sheets()
+
+    def refresh_sheet_choices(self):
+        self.price_sheet_list.delete(0,'end')
+        try:
+            book=load_workbook(self.calc_file.get(),read_only=True,data_only=True)
+            for ws in book.worksheets:
+                try: head=[str(x or '').strip().lower().replace(' ','') for x in next(ws.iter_rows(min_row=1,max_row=1,values_only=True))]
+                except StopIteration: continue
+                if any(x in head for x in ('date','pricedate')) and any(x in head for x in ('close/last','closelast','close','closingprice','price')):
+                    self.price_sheet_list.insert('end',ws.title)
+                    self.price_sheet_list.selection_set('end')
+            book.close()
+        except Exception as exc:
+            messagebox.showwarning('Could not list stock sheets',str(exc))
+        self.refresh_fx_sheets()
+
+    def refresh_fx_sheets(self):
+        path=self.fx_file.get() or self.calc_file.get()
+        choices=['Auto detect']
+        if path and Path(path).is_file():
+            try:
+                book=load_workbook(path,read_only=True,data_only=True)
+                choices += [ws.title for ws in book.worksheets]
+                book.close()
+            except Exception: pass
+        self.fx_sheet_combo['values']=choices
+        if self.fx_sheet.get() not in choices:self.fx_sheet.set('Auto detect')
 
     def add_files(self, key, filetypes):
         paths = filedialog.askopenfilenames(title='Select source files', filetypes=filetypes + [('All files','*.*')])
@@ -110,6 +165,11 @@ class WorkpaperGUI:
         for idx in reversed(listing.curselection()):
             listing.delete(idx)
             del selected[idx]
+
+    def sync_fa_year(self, *_):
+        if self.auto_fa_year.get():
+            value=self.fy_start.get().strip()
+            if value.isdigit(): self.fa_year.set(value)
 
     def choose_output(self):
         path = filedialog.asksaveasfilename(title='Save generated tax workpaper', initialfile='income_tax_return_working.xlsx', defaultextension='.xlsx', filetypes=[('Excel workbook','*.xlsx')])
@@ -129,6 +189,7 @@ class WorkpaperGUI:
         for key, role in (('gains','gl'),('holdings','bystatus'),('pdfs','pdf')):
             selected.extend((role,p) for p in self.file_lists[key][1])
         used=set()
+        staged={}
         for role, raw_path in selected:
             if not raw_path: continue
             src=Path(raw_path).expanduser().resolve()
@@ -144,7 +205,8 @@ class WorkpaperGUI:
                     target=stage/f'{role}-{suffix}-{name}'; suffix+=1
             used.add(target.name.lower())
             shutil.copy2(src,target)
-        return temp, stage
+            staged.setdefault(role, []).append(target)
+        return temp, stage, staged
 
     def generate(self):
         if not self.calc_file.get():
@@ -168,10 +230,22 @@ class WorkpaperGUI:
         if output.exists() and not messagebox.askyesno('Replace file?',f'{output.name} already exists. Replace it?'):
             return
         try:
-            self.temp_workspace,stage=self._stage_selected_files()
+            self.temp_workspace,stage,staged=self._stage_selected_files()
         except Exception as exc:
             messagebox.showerror('Could not stage files',str(exc)); return
-        command=[sys.executable,str(GENERATOR),'--input-dir',str(stage),'--output',str(output.resolve()),'--client-label',label,'--financial-year-start',str(fy),'--fa-calendar-year',str(fa_year)]
+        selected_prices=[self.price_sheet_list.get(i) for i in self.price_sheet_list.curselection()]
+        command=[sys.executable,str(GENERATOR),'--stock-workbook',str(staged['calculation'][0])]
+        if self.fx_file.get().strip():
+            fx_src=Path(self.fx_file.get()).expanduser().resolve()
+            if not fx_src.is_file():
+                self.temp_workspace.cleanup(); self.temp_workspace=None
+                messagebox.showerror('INR workbook missing','The selected INR/rate workbook no longer exists.'); return
+            fx_target=stage/fx_src.name
+            if fx_target.exists(): fx_target=stage/('inr-'+fx_src.name)
+            shutil.copy2(fx_src,fx_target); command += ['--inr-workbook',str(fx_target)]
+        if selected_prices: command += ['--price-sheets',*selected_prices]
+        if self.fx_sheet.get()!='Auto detect': command += ['--fx-sheet',self.fx_sheet.get()]
+        command += ['--gl',*[str(p) for p in staged['gl']],'--bystatus',*[str(p) for p in staged['bystatus']],'--pdf',*[str(p) for p in staged['pdf']],'--output',str(output.resolve()),'--client-label',label,'--fy-start',str(fy),'--fa-year',str(fa_year)]
         self.generate_button.configure(state='disabled'); self.open_button.configure(state='disabled')
         self.status.set('Working…')
         self._write(f'Processing {len(list(stage.iterdir()))} selected file(s) for “{label}”.')
