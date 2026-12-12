@@ -115,6 +115,49 @@ def read_gl_files(paths: list[str]):
     return records,issues
 
 
+def read_holding_files(paths: list[str]):
+    """Read currently sellable acquisition lots from ByStatus Expanded exports.
+
+    These rows are treated as candidate unsold lots, not blindly trusted as-of balances.
+    Each lot is subsequently reconstructed at reporting dates and compared with PDF
+    statement position quantities.
+    """
+    records=[]; issues=[]
+    for path in paths:
+        try:
+            wb=load_workbook(path,data_only=True,read_only=True)
+            found=False
+            for ws in wb.worksheets:
+                if "sellable" not in norm(ws.title):
+                    continue
+                rows=rows_from_sheet(ws)
+                header_i,headers=find_header(rows,["Sellable Qty.","Date Acquired","Record Type"])
+                if header_i is None: continue
+                ix={h:i for i,h in enumerate(headers) if h}
+                def col(*names):
+                    for name in names:
+                        key=norm(name)
+                        if key in ix:return ix[key]
+                    return None
+                fields={"record":col("Record Type"),"symbol":col("Symbol"),"plan":col("Plan Type"),"acq":col("Date Acquired"),"qty":col("Sellable Qty.")}
+                if any(fields[k] is None for k in ("record","symbol","acq","qty")):
+                    issues.append(Issue("Review","ByStatus Import",f"Could not map Record Type, Symbol, Date Acquired and Sellable Qty. in {ws.title}.",path));continue
+                found=True
+                for rn,row in enumerate(rows[header_i+1:],header_i+2):
+                    record=str(row[fields["record"]] or "").strip().lower() if fields["record"]<len(row) else ""
+                    if record not in ("grant","purchase"):continue
+                    get=lambda key: row[fields[key]] if fields[key] is not None and fields[key]<len(row) else None
+                    sym=str(get("symbol") or "").strip().upper();acq=as_date(get("acq"));qty=num(get("qty"))
+                    if not sym or not acq or qty is None or qty<=0:
+                        issues.append(Issue("Review","ByStatus Import",f"Invalid open holding at {ws.title}!row {rn}.",path));continue
+                    records.append({"symbol":sym,"plan":get("plan"),"quantity":qty,"acquired":acq,"basis_usd":None,"sold":None,"proceeds_usd":None,"source":f"{Path(path).name} | {ws.title}!row {rn}","origin":"ByStatus candidate holding"})
+            wb.close()
+            if not found:issues.append(Issue("Review","ByStatus Import","No Sellable worksheet with recognizable holdings rows was found.",path))
+        except Exception as exc:
+            issues.append(Issue("Error","ByStatus Import",str(exc),path))
+    return records,issues
+
+
 def read_market_sheet(path: str, sheet: str):
     wb=load_workbook(path,data_only=True,read_only=True); ws=wb[sheet]; rows=rows_from_sheet(ws); wb.close()
     header_i,headers=find_header(rows,["Date","Close/Last","High"])
@@ -133,8 +176,37 @@ def read_market_sheet(path: str, sheet: str):
     return sorted(out),None
 
 
-def pdf_extract(paths):
-    extracted=[]; issues=[]
+def _statement_end_date(text: str) -> date | None:
+    for line in text.splitlines()[:4]:
+        if "for the period" not in line.lower():continue
+        match=re.search(r"For the Period\s+([A-Za-z]+)\s+\d{1,2}\s*-\s*(?:([A-Za-z]+)\s*)?(\d{1,2}),?\s*(\d{4})",line,re.I)
+        if match:
+            month=match.group(2) or match.group(1)
+            try:return datetime.strptime(f"{month} {match.group(3)} {match.group(4)}","%B %d %Y").date()
+            except ValueError:
+                try:return datetime.strptime(f"{month} {match.group(3)} {match.group(4)}","%b %d %Y").date()
+                except ValueError:pass
+    # Statement covers commonly contain the exact ending date as well.
+    m=re.search(r"Ending Total Value\s*\(as of\s*(\d{1,2}/\d{1,2}/\d{2,4})",text,re.I)
+    return as_date(m.group(1)) if m else None
+
+
+def _extract_pdf_stock_positions(text: str, file_name: str, page_number: int, symbols=("AMD","QCOM")):
+    report_date=_statement_end_date(text)
+    if not report_date or "securitydescriptionquantityshareprice" not in norm(text):return []
+    out=[]
+    for symbol in symbols:
+        # E*TRADE table row e.g. QUALCOMM INC (QCOM) 152.000 $171.050 ...
+        match=re.search(rf"\({re.escape(symbol)}\)\s+([\d,]+\.\d+)",text,re.I)
+        if not match:continue
+        shares=num(match.group(1))
+        if shares is not None:
+            out.append({"symbol":symbol,"date":report_date,"shares":shares,"source":f"{file_name} | PDF page {page_number}"})
+    return out
+
+
+def pdf_extract(paths, symbols=("AMD","QCOM")):
+    extracted=[]; issues=[]; stock_positions=[]
     for path in paths:
         try:
             import pdfplumber
@@ -143,23 +215,28 @@ def pdf_extract(paths):
                     text=(page.extract_text() or "").strip()
                     extracted.append((Path(path).name,pageno,text,"Text extraction" if text else "OCR needed"))
                     if not text: issues.append(Issue("Review","PDF Extraction",f"Page {pageno} has no selectable text; OCR/manual review required.",Path(path).name))
+                    else:stock_positions.extend(_extract_pdf_stock_positions(text,Path(path).name,pageno,symbols))
         except ImportError:
             issues.append(Issue("Review","PDF Extraction","Install pdfplumber to extract PDF text; source file retained in audit list.",Path(path).name))
         except Exception as exc:
             issues.append(Issue("Error","PDF Extraction",str(exc),Path(path).name))
-    return extracted,issues
+    return extracted,issues,stock_positions
 
 
-def make_output(*, fy_start: int, gl_paths: list[str], market_path: str,
+def make_output(*, fy_start: int, gl_paths: list[str], holding_paths: list[str], market_path: str,
                 market_sheets: dict[str,str], rate_path: str, rate_sheet: str,
                 rate_date_col: int, rate_value_col: int, pdf_paths: list[str], output_path: str,
                 rate_rule: str="preceding month-end"):
     fy_start_date=date(fy_start,4,1); fy_end=date(fy_start+1,3,31)
     cy_start=date(fy_start,1,1); cy_end=date(fy_start,12,31)
     issues=[]
-    lots,more=read_gl_files(gl_paths); issues.extend(more)
+    sale_lots,more=read_gl_files(gl_paths); issues.extend(more)
+    open_lots,holding_issues=read_holding_files(holding_paths);issues.extend(holding_issues)
+    lots=sale_lots+open_lots
+    if not holding_paths:
+        issues.append(Issue("Review","FA Completeness","No ByStatus Sellable workbook was selected. Unsold acquisition lots cannot be reconstructed from G&L sale rows alone."))
     issues.extend([
-        Issue("Review","FA Completeness","G&L Expanded sale rows do not establish all unsold lots or complete opening/closing holdings. Reconcile to stock-wise acquisition and holdings source sheets before relying on Schedule FA."),
+        Issue("Review","FA Completeness","ByStatus is a point-in-time source. Historical holdings are reconstructed from acquisition lots and G&L sales, then compared with dated PDF statement balances; investigate every mismatch and any sale/transfer missing from G&L."),
         Issue("Review","Dividend","No structured dividend input mapping is configured; the Dividend schedule remains blank until dividend transactions are independently entered and reviewed."),
         Issue("Review","Other Income / FTC","Other foreign income, withholding evidence, DTAA/Form 67 and Schedule TR are not inferred from PDF text; complete those schedules manually."),
         Issue("Review","Formula Audit","Source formula-by-formula validation is not connected. The source calculation sheet is not copied; compare its formulas and results manually."),
@@ -167,8 +244,14 @@ def make_output(*, fy_start: int, gl_paths: list[str], market_path: str,
     try: rates=load_rate_series(rate_path,rate_sheet,rate_date_col,rate_value_col)
     except Exception as exc: raise ValueError(f"Cannot read INR rate series: {exc}")
     if not rates: issues.append(Issue("Error","INR Working","No valid date/rate rows were found."))
-    pdf_rows,pdf_issues=pdf_extract(pdf_paths); issues.extend(pdf_issues)
     symbols=sorted({x['symbol'] for x in lots if x['symbol']})
+    pdf_rows,pdf_issues,pdf_positions=pdf_extract(pdf_paths,symbols); issues.extend(pdf_issues)
+    if pdf_paths and not pdf_positions:
+        issues.append(Issue("Review","PDF / Holding Reconciliation","No dated stock position totals were parsed from the selected PDFs. Confirm statement layout/OCR and reconcile the holdings manually."))
+    for sym in symbols:
+        for required_date,label in ((cy_end,"Schedule FA calendar-year end"),(fy_end,"assets/liabilities FY-end")):
+            if not any(x["symbol"]==sym and x["date"]==required_date for x in pdf_positions):
+                issues.append(Issue("Review","PDF Coverage",f"No parsed {sym} PDF position balance exactly on {required_date} ({label}); obtain the dated statement or document a manual reconciliation."))
     price_data={}; price_sheets={}
     for sym in symbols:
         sheet=market_sheets.get(sym,"")
@@ -221,6 +304,8 @@ def make_output(*, fy_start: int, gl_paths: list[str], market_path: str,
                        "acquisition_price_date":acquisition_price[0] if acquisition_price else None,
                        "acquisition_fx":acquisition_fx[1] if acquisition_fx else None,
                        "acquisition_fx_date":acquisition_fx[0] if acquisition_fx else None,
+                       "acquisition_cost_usd":qty*acquisition_price[1] if acquisition_price else None,
+                       "acquisition_cost_inr":qty*acquisition_price[1]*acquisition_fx[1] if acquisition_price and acquisition_fx else None,
                        "sale_fx":sale_fx[1] if sale_fx else None,"sale_fx_date":sale_fx[0] if sale_fx else None,
                        "sale_proceeds_usd":lot['proceeds_usd'],"sale_amount_inr":sale_amount_inr,
                        "sale_shares":qty if sold and sold<=cy_end else 0,
@@ -237,18 +322,28 @@ def make_output(*, fy_start: int, gl_paths: list[str], market_path: str,
             if not buy_rate or not sell_rate: issues.append(Issue("Review","Capital Gains",f"Missing INR rate for {sym} acquisition or sale; no INR gain calculated.",lot['source']))
         transactions.append([sym,lot['plan'],acq,qty,lot['basis_usd'],sold,lot['proceeds_usd'],lot['source']])
 
-    # Peak investment value for each lot: use the highest supplied daily High while the
-    # lot existed during the calendar reporting period, not merely its year-end balance.
+    # User's high-value definition is closing-price based (not intraday High):
+    # find the highest daily Close/Last while each lot existed in the calendar year.
     for item in fa:
         sym=item['symbol']; start=max(cy_start,item['acquired']); end=min(cy_end,item['sold'] or cy_end)
-        candidates=[x for x in price_data.get(sym,[]) if start<=x[0]<=end and x[2] is not None]
+        candidates=[x for x in price_data.get(sym,[]) if start<=x[0]<=end]
         if candidates:
-            peak=max(candidates,key=lambda x:x[2]); pr=rate_for(peak[0])
-            item.update(peak_price=peak[2],peak_date=peak[0],peak_rate=pr[1] if pr else None,
-                        peak_inr=item['quantity']*peak[2]*pr[1] if pr else None)
+            peak=max(candidates,key=lambda x:x[1]); pr=rate_for(peak[0])
+            item.update(peak_price=peak[1],peak_date=peak[0],peak_rate=pr[1] if pr else None,
+                        peak_inr=item['quantity']*peak[1]*pr[1] if pr else None)
         # Reconciliation against imported source calculations: USD cost/proceeds are source data,
         # but no source worksheet calculation values are copied into generated schedules.
         reconciliation.append([sym,item['acquired'],item['source'],"FA closing value",None,item['closing_inr'],None,"Independent close × shares × supplied INR rate"])
+
+    # PDF holdings are statement-date control totals. The acquisition lots are reconstructed
+    # from ByStatus and later G&L sales, then cross-checked against these dated position totals.
+    for position in pdf_positions:
+        dt=position["date"]; sym=position["symbol"]
+        reconstructed=sum(x["quantity"] for x in lots if x["symbol"]==sym and x["acquired"]<=dt and (not x["sold"] or x["sold"]>dt))
+        diff=round(reconstructed-position["shares"],6)
+        reconciliation.append([sym,dt,position["source"],"PDF statement shares",position["shares"],reconstructed,diff,"Reconstructed lot balance: ByStatus candidate lots + G&L sale dates"])
+        if abs(diff)>0.001:
+            issues.append(Issue("Review","PDF / Holding Reconciliation",f"{sym} share mismatch at {dt}: reconstructed {reconstructed:g}, PDF statement {position['shares']:g}, difference {diff:g}.",position["source"]))
 
     wb=Workbook(); wb.remove(wb.active)
     navy="17365D"; blue="D9EAF7"; green="E2F0D9"; red="FCE4D6"; white="FFFFFF"
@@ -280,18 +375,20 @@ def make_output(*, fy_start: int, gl_paths: list[str], market_path: str,
         ["Capital gains / income period",f"{fy_start_date} to {fy_end}","Financial year"],
         ["Schedule FA reporting period",f"{cy_start} to {cy_end}","Calendar year associated with FY start year"],
         ["Assets & liabilities date",str(fy_end),"FY-end date requested"],
-        ["Imported sale lots",len(lots),"From selected G&L Expanded workbook(s)"],
+        ["Imported G&L sale lots",len(sale_lots),"From selected G&L Expanded workbook(s)"],
+        ["Imported ByStatus candidate open lots",len(open_lots),"Reconstructed by acquisition date and checked against dated PDF balances"],
+        ["Parsed dated PDF share balances",len(pdf_positions),"Compared with reconstructed holdings in Reconciliation"],
         ["Stocks with market sheets",len(price_data),"Sheet selection is explicit"],
         ["Open review/error items",len(issues),"See Error Report; do not file without review"],
         ["Calculation status","DRAFT — REVIEW REQUIRED","Not legal or tax advice; classification and statutory rates require professional validation"],
     ],"Values independently calculated from selected source sheets. The source calculation tabs are not copied.",False)
-    fa_headers=["Symbol","Acquisition Date","Opening Shares (1 Jan)","Acquired Shares","Share Price USD at Acquisition","Price Date Used","Acquisition FX Rate","Acquisition FX Date","Adjusted Cost Basis USD","Sale Date","Shares Sold by 31 Dec","Sale Proceeds USD","Sale FX Rate","Sale FX Date","Total Sale Amount INR","Shares Remaining after Sale","MV Rate USD at 31 Dec","Market Price Date Used","INR Rate at 31 Dec","INR Rate Date Used","Closing Value INR","Sale Date or Closing Date","Share High Value USD","Share High Value Date","Exchange Rate INR at High","Peak Value INR","For AL: Shares at FY-end","For AL: Cost Basis USD","For AL: Cost Basis INR at acquisition FX","Source Reference"]
+    fa_headers=["Symbol","Acquisition Date","Opening Shares (1 Jan)","Acquired Shares","Share Price USD at Acquisition","Price Date Used","Acquisition FX Rate","Acquisition FX Date","Cost of Acquisition USD","Cost of Acquisition INR","Adjusted Cost Basis USD","Sale Date","Shares Sold by 31 Dec","Sale Proceeds USD","Sale FX Rate","Sale FX Date","Total Sale Amount INR","Shares Remaining after Sale","MV Rate USD at 31 Dec","Market Price Date Used","INR Rate at 31 Dec","INR Rate Date Used","Closing Value INR","Sale Date or Closing Date","Share High Value USD (Close/Last basis)","Share High Value Date (Close/Last basis)","Exchange Rate INR at High","Peak Value INR","For AL: Shares at FY-end","For AL: Cost Basis USD","For AL: Cost Basis INR at acquisition FX","Source Reference"]
     fa_rows=[]
     for x in fa:
         fy_qty=x['quantity'] if not x['sold'] or x['sold']>fy_end else 0
         sale_or_close=x['sold'] if x['sold'] and x['sold']<=cy_end else (cy_end if x['closing_qty'] else None)
-        fa_rows.append([x['symbol'],x['acquired'],x['opening_qty'],x['quantity'],x['acquisition_price'],x['acquisition_price_date'],x['acquisition_fx'],x['acquisition_fx_date'],x['cost_usd'],x['sold'],x['sale_shares'],x['sale_proceeds_usd'],x['sale_fx'],x['sale_fx_date'],x['sale_amount_inr'],x['closing_qty'],x['market_price'],x['market_date'],x['rate'],x['rate_date'],x['closing_inr'],sale_or_close,x['peak_price'],x['peak_date'],x['peak_rate'],x['peak_inr'],fy_qty,x['cost_usd'] if fy_qty else 0,(x['cost_usd']*x['acquisition_fx'] if fy_qty and x['acquisition_fx'] else (0 if not fy_qty else None)),x['source']])
-    add_sheet("FA Valuation","SCHEDULE FA — CALENDAR YEAR HOLDINGS",fa_headers,fa_rows,f"Reporting period {cy_start} to {cy_end}; snapshot price/FX uses last available observation on or before the valuation date.")
+        fa_rows.append([x['symbol'],x['acquired'],x['opening_qty'],x['quantity'],x['acquisition_price'],x['acquisition_price_date'],x['acquisition_fx'],x['acquisition_fx_date'],x['acquisition_cost_usd'],x['acquisition_cost_inr'],x['cost_usd'],x['sold'],x['sale_shares'],x['sale_proceeds_usd'],x['sale_fx'],x['sale_fx_date'],x['sale_amount_inr'],x['closing_qty'],x['market_price'],x['market_date'],x['rate'],x['rate_date'],x['closing_inr'],sale_or_close,x['peak_price'],x['peak_date'],x['peak_rate'],x['peak_inr'],fy_qty,x['acquisition_cost_usd'] if fy_qty else 0,x['acquisition_cost_inr'] if fy_qty else 0,x['source']])
+    add_sheet("FA Valuation","SCHEDULE FA — CALENDAR YEAR HOLDINGS",fa_headers,fa_rows,f"Reporting period {cy_start} to {cy_end}; peak is the highest daily closing price while held (not intraday High). Prices/FX use supplied sheets; PDF statement share totals are cross-matched in Reconciliation.")
     add_sheet("Capital Gains","CAPITAL GAINS — INDEPENDENT INR WORKING",["Symbol","Date Acquired","Date Sold","Quantity","Cost Basis USD","Acquisition FX","FX Date","Cost INR","Proceeds USD","Sale FX","FX Date","Sale INR","Gain / (Loss) INR","Holding Days","Indicative Holding Period","Source Reference"],[[x[k] for k in ["symbol","acquired","sold","quantity","cost_usd","buy_rate","buy_rate_date","cost_inr","proceeds_usd","sale_rate","sale_rate_date","sale_inr","gain","holding_days","classification","source"]] for x in cg],f"Financial year {fy_start_date} to {fy_end}. FX follows the source workbook's preceding-month-end rule; verify it against the applicable statutory conversion rule.")
     add_sheet("Dividend","DIVIDEND INCOME",["Issuer","Payment Date","Gross Dividend FC","Foreign Tax FC","Net Dividend FC","Currency","FX Rate","FX Date","Gross INR","Tax Withheld INR","Source Reference"],[],"No structured dividend input was supplied/mapped. Add dividend source mapping before relying on this empty schedule.")
     add_sheet("Other Income","OTHER FOREIGN INCOME",["Income Type","Date","Gross FC","Tax Withheld FC","Currency","FX Rate","Gross INR","Tax INR","Classification / Review","Source Reference"],[],"No other-income records are automatically inferred from G&L sales. Review all PDF statements and add mapped income records.")

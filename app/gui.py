@@ -16,7 +16,7 @@ class TaxWorkingApp(tk.Tk):
         self.configure(bg="#f3f6fa")
         self.market_path=tk.StringVar();self.rate_path=tk.StringVar();self.fy=tk.IntVar(value=2025)
         self.rate_sheet=tk.StringVar();self.date_col=tk.StringVar(value="1");self.rate_col=tk.StringVar(value="2")
-        self.gl_paths=[];self.pdf_paths=[];self.sheet_vars={}
+        self.gl_paths=[];self.holding_paths=[];self.pdf_paths=[];self.sheet_vars={}
         self._style();self._build()
 
     def _style(self):
@@ -66,7 +66,7 @@ class TaxWorkingApp(tk.Tk):
         middle=ttk.Frame(main);middle.pack(fill="both",expand=True)
         left=ttk.Frame(middle,style="Card.TFrame",padding=14);left.pack(side="left",fill="both",expand=True,padx=(0,8))
         ttk.Label(left,text="3  Choose source worksheets",style="Section.TLabel").pack(anchor="w")
-        ttk.Label(left,text="Select the price history worksheet for each symbol. The app reads Date, Close/Last and High columns; no FA/G&L result sheet is copied.",background="#ffffff",foreground="#607086",wraplength=485).pack(anchor="w",pady=(5,8))
+        ttk.Label(left,text="Select the price history worksheet for each symbol. The app reads Date and Close/Last (High is optional); the peak uses highest closing price, not intraday High. No FA/G&L result sheet is copied.",background="#ffffff",foreground="#607086",wraplength=485).pack(anchor="w",pady=(5,8))
         self.map_frame=ttk.Frame(left,style="Card.TFrame");self.map_frame.pack(fill="both",expand=True)
         self.map_canvas=tk.Canvas(self.map_frame,bg="white",highlightthickness=0)
         self.map_scroll=ttk.Scrollbar(self.map_frame,orient="vertical",command=self.map_canvas.yview)
@@ -77,15 +77,19 @@ class TaxWorkingApp(tk.Tk):
         ttk.Label(self.map_inner,text="Select a stock workbook to load available worksheet names.",background="#ffffff",foreground="#8795a6").pack(anchor="w",pady=6)
         right=ttk.Frame(middle,style="Card.TFrame",padding=14);right.pack(side="left",fill="both",expand=True,padx=(8,0))
         ttk.Label(right,text="4  Transaction & statement files",style="Section.TLabel").pack(anchor="w")
-        ttk.Label(right,text="G&L Expanded workbooks are independently recalculated for sale lots in the selected FY. PDFs are extracted for review; scanned pages are flagged.",background="#ffffff",foreground="#607086",wraplength=450).pack(anchor="w",pady=(5,8))
+        ttk.Label(right,text="Use separate G&L sale exports and ByStatus Sellable holdings. Dated PDF share totals are parsed and reconciled to reconstructed lots; scanned pages are flagged.",background="#ffffff",foreground="#607086",wraplength=450).pack(anchor="w",pady=(5,6))
         buttons=ttk.Frame(right,style="Card.TFrame");buttons.pack(fill="x")
-        ttk.Button(buttons,text="Add G&L workbook(s)",command=self._add_gl).pack(side="left")
+        ttk.Button(buttons,text="Add G&L sale workbook(s)",command=self._add_gl).pack(side="left")
         ttk.Button(buttons,text="Remove selected",command=self._remove_gl).pack(side="left",padx=6)
-        self.gl_tree=ttk.Treeview(right,columns=("file",),show="headings",height=6);self.gl_tree.heading("file",text="Selected G&L source files");self.gl_tree.column("file",width=400);self.gl_tree.pack(fill="x",pady=(8,12))
+        self.gl_tree=ttk.Treeview(right,columns=("file",),show="headings",height=3);self.gl_tree.heading("file",text="G&L Expanded — sale transactions");self.gl_tree.column("file",width=400);self.gl_tree.pack(fill="x",pady=(5,7))
+        buttons=ttk.Frame(right,style="Card.TFrame");buttons.pack(fill="x")
+        ttk.Button(buttons,text="Add ByStatus holdings workbook(s)",command=self._add_holdings).pack(side="left")
+        ttk.Button(buttons,text="Remove selected",command=self._remove_holdings).pack(side="left",padx=6)
+        self.holding_tree=ttk.Treeview(right,columns=("file",),show="headings",height=3);self.holding_tree.heading("file",text="ByStatus Expanded — Sellable lots");self.holding_tree.column("file",width=400);self.holding_tree.pack(fill="x",pady=(5,7))
         buttons=ttk.Frame(right,style="Card.TFrame");buttons.pack(fill="x")
         ttk.Button(buttons,text="Add PDF statement(s)",command=self._add_pdf).pack(side="left")
         ttk.Button(buttons,text="Remove selected",command=self._remove_pdf).pack(side="left",padx=6)
-        self.pdf_tree=ttk.Treeview(right,columns=("file",),show="headings",height=6);self.pdf_tree.heading("file",text="Selected PDF statements");self.pdf_tree.column("file",width=400);self.pdf_tree.pack(fill="x",pady=(8,0))
+        self.pdf_tree=ttk.Treeview(right,columns=("file",),show="headings",height=3);self.pdf_tree.heading("file",text="PDF statements — dated stock balance control totals");self.pdf_tree.column("file",width=400);self.pdf_tree.pack(fill="x",pady=(5,0))
         note=ttk.Label(main,text="Important: draft working tool only. Validate source completeness, applicable Schedule FA instructions, conversion rules, capital-gains classification, FTC and notified AY forms with a qualified tax professional.",style="Sub.TLabel",wraplength=1020)
         note.pack(anchor="w",pady=(12,0))
 
@@ -124,14 +128,14 @@ class TaxWorkingApp(tk.Tk):
         if not names:
             ttk.Label(self.map_inner,text="No worksheets found",background="white").pack(anchor="w");return
         symbols=set()
-        for p in self.gl_paths:
+        for p in (self.gl_paths + self.holding_paths):
             try:
                 w=load_workbook(p,read_only=True,data_only=True)
                 for s in w:
                     for row in s.iter_rows(min_row=1,max_row=min(5,s.max_row),values_only=True):
                         if row and str(row[0]).strip().lower()=="record type" and len(row)>1:
                             for rr in s.iter_rows(min_row=2,values_only=True):
-                                if rr and str(rr[0]).strip().lower()=="sell" and len(rr)>1:symbols.add(str(rr[1]).strip().upper())
+                                if rr and str(rr[0]).strip().lower() in ("sell","grant","purchase") and len(rr)>1:symbols.add(str(rr[1]).strip().upper())
                             break
                 w.close()
             except Exception:pass
@@ -151,14 +155,27 @@ class TaxWorkingApp(tk.Tk):
         ps=filedialog.askopenfilenames(title="Select G&L Expanded workbook(s)",filetypes=[("Excel workbooks","*.xlsx *.xlsm")])
         for p in ps:
             if p not in self.gl_paths:self.gl_paths.append(p);self.gl_tree.insert("","end",iid=p,values=(Path(p).name,))
-        if self.market_path.get():
-            try:
-                w=load_workbook(self.market_path.get(),read_only=True,data_only=True);names=w.sheetnames;w.close();self._render_maps(names)
-            except Exception:pass
+        self._refresh_sheet_maps()
     def _remove_gl(self):
         for iid in self.gl_tree.selection():
             if iid in self.gl_paths:self.gl_paths.remove(iid)
             self.gl_tree.delete(iid)
+        self._refresh_sheet_maps()
+    def _add_holdings(self):
+        ps=filedialog.askopenfilenames(title="Select ByStatus Expanded holdings workbook(s)",filetypes=[("Excel workbooks","*.xlsx *.xlsm")])
+        for p in ps:
+            if p not in self.holding_paths:self.holding_paths.append(p);self.holding_tree.insert("","end",iid=p,values=(Path(p).name,))
+        self._refresh_sheet_maps()
+    def _remove_holdings(self):
+        for iid in self.holding_tree.selection():
+            if iid in self.holding_paths:self.holding_paths.remove(iid)
+            self.holding_tree.delete(iid)
+        self._refresh_sheet_maps()
+    def _refresh_sheet_maps(self):
+        if self.market_path.get():
+            try:
+                w=load_workbook(self.market_path.get(),read_only=True,data_only=True);names=w.sheetnames;w.close();self._render_maps(names)
+            except Exception:pass
     def _add_pdf(self):
         ps=filedialog.askopenfilenames(title="Select statement PDFs",filetypes=[("PDF statements","*.pdf")])
         for p in ps:
@@ -172,7 +189,9 @@ class TaxWorkingApp(tk.Tk):
         try:
             y=int(self.fy.get())
             if not self.market_path.get() or not self.rate_path.get() or not self.rate_sheet.get():raise ValueError("Select both workbook sources and an INR rate sheet.")
-            if not self.gl_paths:raise ValueError("Add at least one G&L Expanded transaction workbook.")
+            if not self.gl_paths:raise ValueError("Add at least one G&L Expanded sale-transaction workbook.")
+            if not self.holding_paths:raise ValueError("Add at least one ByStatus Expanded holdings workbook so unsold acquisition lots can be included.")
+            if not self.pdf_paths:raise ValueError("Add dated PDF statements to cross-check reconstructed shares at the reporting dates.")
             maps={}
             for old,var in self.sheet_vars.items():
                 sym=self.symbol_entries[old].get().strip().upper(); sheet=var.get().strip()
@@ -181,7 +200,7 @@ class TaxWorkingApp(tk.Tk):
             out=filedialog.asksaveasfilename(title="Save new tax working workbook",defaultextension=".xlsx",initialfile=f"Tax_Working_FY{y}-{str(y+1)[-2:]}.xlsx",filetypes=[("Excel workbook","*.xlsx")])
             if not out:return
             self.status.configure(text="Calculating independently and assembling workbook…");self.update_idletasks()
-            result=make_output(fy_start=y,gl_paths=self.gl_paths,market_path=self.market_path.get(),market_sheets=maps,rate_path=self.rate_path.get(),rate_sheet=self.rate_sheet.get(),rate_date_col=int(self.date_col.get()),rate_value_col=int(self.rate_col.get()),pdf_paths=self.pdf_paths,output_path=out)
+            result=make_output(fy_start=y,gl_paths=self.gl_paths,holding_paths=self.holding_paths,market_path=self.market_path.get(),market_sheets=maps,rate_path=self.rate_path.get(),rate_sheet=self.rate_sheet.get(),rate_date_col=int(self.date_col.get()),rate_value_col=int(self.rate_col.get()),pdf_paths=self.pdf_paths,output_path=out)
             self.status.configure(text=f"Created {Path(out).name} — {result['issues']} review item(s).")
             messagebox.showinfo("Working file created",f"Saved new workbook:\n{out}\n\nSale lots in FY: {result['capital_gains']}\nFA holding lots: {result['fa_rows']}\nReview/error items: {result['issues']}\n\nOpen Error Report and manually validate all schedules before use.")
         except Exception as e:
