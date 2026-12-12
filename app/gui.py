@@ -34,6 +34,15 @@ class TaxWorkingApp(tk.Tk):
         s.configure("Treeview.Heading",font=("Segoe UI",9,"bold"))
 
     def _build(self):
+        # Keep the primary action pinned to the actual window edge. On smaller
+        # displays the mapping/file panels can consume all available height;
+        # nesting this bar inside `main` allowed Generate to fall below the fold.
+        actionbar=ttk.Frame(self,padding=(18,8))
+        actionbar.pack(side="bottom",fill="x")
+        ttk.Separator(actionbar,orient="horizontal").pack(side="top",fill="x",pady=(0,7))
+        self.status=ttk.Label(actionbar,text="Ready — choose input files, map sheets, then generate.",style="Sub.TLabel")
+        self.status.pack(side="left",fill="x",expand=True)
+        ttk.Button(actionbar,text="Generate new Excel working file",style="Accent.TButton",command=self._generate).pack(side="right")
         main=ttk.Frame(self,padding=(24,18));main.pack(fill="both",expand=True)
         ttk.Label(main,text="Foreign Assets & Income Tax Working",style="Title.TLabel").pack(anchor="w")
         ttk.Label(main,text="Independent calculation from selected stock, transaction and exchange-rate sheets — reusable by financial year.",style="Sub.TLabel").pack(anchor="w",pady=(3,14))
@@ -77,9 +86,6 @@ class TaxWorkingApp(tk.Tk):
         ttk.Button(buttons,text="Add PDF statement(s)",command=self._add_pdf).pack(side="left")
         ttk.Button(buttons,text="Remove selected",command=self._remove_pdf).pack(side="left",padx=6)
         self.pdf_tree=ttk.Treeview(right,columns=("file",),show="headings",height=6);self.pdf_tree.heading("file",text="Selected PDF statements");self.pdf_tree.column("file",width=400);self.pdf_tree.pack(fill="x",pady=(8,0))
-        footer=ttk.Frame(main);footer.pack(fill="x",pady=(14,0))
-        self.status=ttk.Label(footer,text="Ready — choose input files, map sheets, then generate.",style="Sub.TLabel");self.status.pack(side="left",fill="x",expand=True)
-        ttk.Button(footer,text="Generate new Excel working file",style="Accent.TButton",command=self._generate).pack(side="right")
         note=ttk.Label(main,text="Important: draft working tool only. Validate source completeness, applicable Schedule FA instructions, conversion rules, capital-gains classification, FTC and notified AY forms with a qualified tax professional.",style="Sub.TLabel",wraplength=1020)
         note.pack(anchor="w",pady=(12,0))
 
