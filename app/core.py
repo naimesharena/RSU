@@ -701,6 +701,10 @@ def make_output(*, fy_start: int, gl_paths: list[str] | None = None, holding_pat
             item.update(peak_price=peak[1],peak_date=peak[0],peak_rate=pr[1] if pr else None,
                         peak_rate_date=pr[0] if pr else None,
                         peak_inr=item['quantity']*peak[1]*pr[1] if pr else None)
+        else:
+            item.update(peak_price=None,peak_date=None,peak_rate=None,peak_rate_date=None,peak_inr=None)
+            if price_data.get(sym):
+                issues.append(Issue("Review","FA Valuation",f"No daily close found for {sym} in holding window {start} to {end}; peak value left blank.",price_sheets.get(sym,"")))
         # Reconciliation against imported source calculations: USD cost/proceeds are source data,
         # but no source worksheet calculation values are copied into generated schedules.
         reconciliation.append([sym,item['acquired'],item['source'],"FA closing value",None,item['closing_inr'],None,"Independent close × shares × supplied INR rate"])

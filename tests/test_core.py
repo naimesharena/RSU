@@ -218,6 +218,31 @@ class CoreTests(unittest.TestCase):
             self.assertFalse(any("No Stooq data" in t for t in err_texts))
             out.close()
 
+    def test_make_output_does_not_crash_when_stooq_has_no_data(self):
+        with tempfile.TemporaryDirectory() as d:
+            d=Path(d)
+            gl=Workbook();s=gl.active;s.title="G&L_Expanded"
+            s.append(["Record Type","Symbol","Plan Type","Quantity","Date Acquired","Adjusted Cost Basis","Date Sold","Total Proceeds"])
+            s.append(["Sell","ACME","ESPP",2,"01/15/2024",100,"08/15/2025",160]);gl.save(d/"gl.xlsx")
+            fx=Workbook();r=fx.active;r.title="Rates";r.append(["Date","TT BUY"])
+            r.append([datetime(2023,12,31),78]);r.append([datetime(2024,12,31),80]);r.append([datetime(2025,7,31),82]);r.append([datetime(2025,12,31),85]);fx.save(d/"rates.xlsx")
+            class Response:
+                def __enter__(self):return self
+                def __exit__(self,*args):pass
+                def read(self,limit):return b"No data"
+            with patch("app.core.urlopen",return_value=Response()):
+                result=make_output(fy_start=2025,gl_paths=[str(d/"gl.xlsx")],holding_paths=[],market_path=None,
+                                   market_sheets={},rate_path=str(d/"rates.xlsx"),rate_sheet="Rates",
+                                   rate_date_col=1,rate_value_col=2,pdf_paths=[],output_path=str(d/"output.xlsx"))
+            out=load_workbook(d/"output.xlsx",data_only=True)
+            # Workbook is still produced; missing prices are reported, not crashed.
+            self.assertIsNone(out["FA Valuation"]["Y4"].value)  # peak price blank
+            self.assertIsNone(out["FA Valuation"]["AA4"].value) # peak rate blank
+            err_rows=list(out["Error Report"].iter_rows(min_row=2, values_only=True))
+            err_texts=[str(r[2]) for r in err_rows if r and r[2]]
+            self.assertTrue(any("No Stooq data" in t or "Stooq" in t for t in err_texts))
+            out.close()
+
     def test_pdf_positions_parse_statement_date_and_share_total(self):
         text=("CLIENT STATEMENT For the Period November 1- December31, 2025 Page 8 of 10\\n"
               "Security Description Quantity Share Price Total Cost Market Value Gain/(Loss)\\n"
