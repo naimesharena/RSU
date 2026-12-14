@@ -10,7 +10,9 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from io import BytesIO
+from io import BytesIO, StringIO
+import csv
+import json
 import re
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -97,35 +99,51 @@ def normalize_data_root(path: str | Path | None):
     return candidate
 
 
-FEED_REPOSITORY="naimesharena/RSU"
-FEED_BRANCH="arena/d0bb8a22-rsu"
-FEED_FILES=(
-    "data/stock-history/US_Stock_History.xlsx",
-    "data/SBI-TT-rate/USD.xlsx",
-    "data/RBI-reference-rate/USD.xlsx",
-)
+# Exchange-rate feed (SBI TT BUY primary, RBI reference fallback).
+# Pinned to the requested exchange-rate repository/commit.
+RATE_FEED_REPOSITORY="naimesharena/exchange-rate"
+RATE_FEED_REF="064b008b4df45d221279359a601d4c34e2fa116a"
+RATE_FEED_DATA_PATH="exchange rate/data"
 
 
-def fetch_live_feed_data(include_stock=True):
-    """Fetch required feed blobs on demand into memory; never persist them locally."""
-    requested_files=FEED_FILES if include_stock else tuple(path for path in FEED_FILES if "stock-history" not in path)
-    def fetch_one(relative_path):
-        api_url=(f"https://api.github.com/repos/{FEED_REPOSITORY}/contents/"
-                 f"{quote(relative_path,safe='/')}?{urlencode({'ref':FEED_BRANCH})}")
-        request=Request(api_url,headers={"Accept":"application/vnd.github.raw+json",
-                                         "User-Agent":"RSU-tax-working-tool"})
-        try:
-            with urlopen(request,timeout=20) as response:payload=response.read(50*1024*1024+1)
-            if len(payload)>50*1024*1024:raise ValueError("Feed file exceeded 50 MB safety limit")
-            if not payload:raise ValueError("GitHub returned an empty feed file")
-            return relative_path,payload,None
-        except Exception as exc:
-            return relative_path,None,Issue("Error","Daily Feed Fetch",
-                f"Could not fetch {relative_path} from {FEED_BRANCH}: {exc}.",relative_path)
+def _fetch_repo_file(repository, ref, remote_path, *, canonical_key=None, error_area="Daily Feed Fetch"):
+    """Fetch one file from a GitHub repo via the Contents API (raw)."""
+    api_url=(f"https://api.github.com/repos/{repository}/contents/"
+             f"{quote(remote_path, safe='/')}?{urlencode({'ref': ref})}")
+    request=Request(api_url,headers={"Accept":"application/vnd.github.raw+json",
+                                     "User-Agent":"RSU-tax-working-tool"})
+    key=canonical_key or remote_path
+    try:
+        with urlopen(request,timeout=20) as response:payload=response.read(50*1024*1024+1)
+        if len(payload)>50*1024*1024:raise ValueError("Feed file exceeded 50 MB safety limit")
+        if not payload:raise ValueError("GitHub returned an empty feed file")
+        return key,payload,None
+    except Exception as exc:
+        return key,None,Issue("Error",error_area,
+            f"Could not fetch {remote_path} from {repository}@{ref}: {exc}.",remote_path)
+
+
+def fetch_live_feed_data(include_stock=False, currency="USD"):
+    """Fetch required exchange-rate feed blobs on demand into memory.
+
+    Exchange rates come from the pinned exchange-rate repository (SBI TT BUY /
+    RBI reference). Stock history is fetched via Stooq (API-only) unless a
+    manual/local workbook override is provided.
+    """
+    currency=currency.upper()
+    _ = include_stock  # backward-compatible no-op; stock is API-only now
+    requests=[]
+    for name in ("SBI-TT-rate","RBI-reference-rate"):
+        canonical=f"data/{name}/{currency}.xlsx"
+        remote=f"{RATE_FEED_DATA_PATH}/{name}/{currency}.xlsx"
+        requests.append((RATE_FEED_REPOSITORY,RATE_FEED_REF,remote,canonical))
     blobs={};issues=[]
-    with ThreadPoolExecutor(max_workers=len(requested_files)) as executor:
-        for relative_path,payload,issue in executor.map(fetch_one,requested_files):
-            if payload is not None:blobs[relative_path]=payload
+    def fetch_one(spec):
+        repo,ref,remote_path,canonical_key=spec
+        return _fetch_repo_file(repo,ref,remote_path,canonical_key=canonical_key)
+    with ThreadPoolExecutor(max_workers=len(requests)) as executor:
+        for key,payload,issue in executor.map(fetch_one,requests):
+            if payload is not None:blobs[key]=payload
             if issue:issues.append(issue)
     return blobs,issues
 
@@ -153,7 +171,7 @@ def load_repository_rates(data_root: str | Path | None, currency="USD", feed_fil
     sbi_source=feed_files.get(sbi_relative)
     if sbi_source is None and sbi_path and sbi_path.exists():sbi_source=sbi_path
     if sbi_source is not None:
-        source_label=(f"{sbi_relative} ({FEED_BRANCH})" if isinstance(sbi_source,(bytes,bytearray,memoryview)) else str(sbi_path))
+        source_label=(f"{sbi_relative} ({RATE_FEED_REPOSITORY}@{RATE_FEED_REF})" if isinstance(sbi_source,(bytes,bytearray,memoryview)) else str(sbi_path))
         try:
             wb=_open_workbook_source(sbi_source)
             ws=next((ws for ws in wb.worksheets if ws.title.upper()==currency),wb[wb.sheetnames[0]])
@@ -184,7 +202,7 @@ def load_repository_rates(data_root: str | Path | None, currency="USD", feed_fil
     rbi_source=feed_files.get(rbi_relative)
     if rbi_source is None and rbi_path and rbi_path.exists():rbi_source=rbi_path
     if rbi_source is not None:
-        source_label=(f"{rbi_relative} ({FEED_BRANCH})" if isinstance(rbi_source,(bytes,bytearray,memoryview)) else str(rbi_path))
+        source_label=(f"{rbi_relative} ({RATE_FEED_REPOSITORY}@{RATE_FEED_REF})" if isinstance(rbi_source,(bytes,bytearray,memoryview)) else str(rbi_path))
         try:
             wb=_open_workbook_source(rbi_source)
             ws=next((ws for ws in wb.worksheets if ws.title.upper()==currency),wb[wb.sheetnames[0]])
@@ -321,6 +339,143 @@ def read_market_sheet(path, sheet: str):
     return sorted(out),None
 
 
+def stooq_symbol(symbol: str) -> str:
+    """Map a US ticker to Stooq's symbol format (best-effort)."""
+    s=symbol.strip().lower()
+    known_suffixes=(".us",".uk",".de",".hk",".jp",".pl")
+    if any(s.endswith(suf) for suf in known_suffixes):
+        return s
+    # Stooq uses '-' instead of '.' for share classes (BRK.B -> brk-b.us).
+    return s.replace(".", "-") + ".us"
+
+
+def market_date_window(lots, symbol, cy_end, fy_end):
+    """Minimal [start,end] window needed for a symbol's price lookups."""
+    sym_lots=[x for x in lots if x.get("symbol")==symbol]
+    if not sym_lots:
+        return None
+    acquired=[x["acquired"] for x in sym_lots if x.get("acquired")]
+    if not acquired:
+        return None
+    start=min(acquired) - timedelta(days=10)  # buffer for last-available-on-or-before
+    candidates=[cy_end, fy_end] + [x["sold"] for x in sym_lots if x.get("sold")] + acquired
+    end=max(d for d in candidates if d is not None) + timedelta(days=5)
+    return start, end
+
+
+def fetch_stooq_series(symbol: str, start: date, end: date, *, ticker: str | None = None):
+    """Fetch daily close/high rows from Stooq for [start,end].
+
+    Returns (series, issue). series is [(date, close, high, row_no), ...] sorted.
+    """
+    stooq=ticker or stooq_symbol(symbol)
+    params={"s": stooq, "d1": start.strftime("%Y%m%d"), "d2": end.strftime("%Y%m%d"), "i": "d"}
+    url="https://stooq.com/q/d/l/?" + urlencode(params)
+    source=f"Stooq daily CSV ({stooq}) {start.isoformat()}..{end.isoformat()}"
+    request=Request(url, headers={"User-Agent":"Mozilla/5.0 (compatible; RSU-tax-working-tool/1.0)"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            payload=response.read(5*1024*1024+1)
+        if len(payload)>5*1024*1024:
+            return [], Issue("Error","Market Data",f"Stooq response exceeded 5 MB safety limit for {symbol}.",source)
+        text=payload.decode("utf-8-sig", errors="replace").strip()
+    except Exception as exc:
+        return [], Issue("Error","Market Data",f"Could not fetch Stooq prices for {symbol} ({stooq}): {exc}",url)
+    if not text or text.lower().startswith("no data") or text.lower().startswith("exceeded"):
+        return [], Issue("Review","Market Data",f"No Stooq data returned for {symbol} ({stooq}) in {start.isoformat()}..{end.isoformat()}.",source)
+    # Stooq can return an HTML page (hit limit / block) instead of CSV.
+    head=text[:200].lower()
+    if head.startswith("<!") or head.startswith("<html") or "<html" in head:
+        return [], Issue("Error","Market Data",f"Stooq returned an HTML page (not CSV) for {symbol} ({stooq}); the daily limit may be reached or the request was blocked.",source)
+    reader=csv.DictReader(StringIO(text))
+    out=[]
+    for rn, row in enumerate(reader, 2):
+        row_ci={str(k).strip().lower(): v for k, v in row.items() if k}
+        d=as_date(row_ci.get("date"))
+        close=num(row_ci.get("close"))
+        high=num(row_ci.get("high"))
+        if d and close is not None:
+            out.append((d,close,high,rn))
+    if not out:
+        preview=text[:120].replace("\n"," ")
+        return [], Issue("Review","Market Data",f"Stooq CSV for {symbol} ({stooq}) contained no usable Date/Close rows. Response preview: {preview}",source)
+    return sorted(out), None
+
+
+def yahoo_symbol(symbol: str) -> str:
+    """Map a US ticker to Yahoo Finance chart symbol (best-effort)."""
+    s=symbol.strip().upper()
+    # Yahoo uses '-' for share classes (BRK.B -> BRK-B).
+    return s.replace(".", "-")
+
+
+def fetch_yahoo_series(symbol: str, start: date, end: date, *, ticker: str | None = None):
+    """Fetch daily close/high rows from Yahoo Finance chart API for [start,end].
+
+    Returns (series, issue). series is [(date, close, high, row_no), ...] sorted.
+    """
+    ys=ticker or yahoo_symbol(symbol)
+    p1=int((datetime(start.year,start.month,start.day) - datetime(1970,1,1)).total_seconds())
+    p2=int((datetime(end.year,end.month,end.day) - datetime(1970,1,1)).total_seconds()) + 86399
+    params={"interval":"1d","period1":str(p1),"period2":str(p2),"events":"history","includeAdjustedClose":"false"}
+    url=f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(ys,safe='.-=')}?" + urlencode(params)
+    source=f"Yahoo Finance chart ({ys}) {start.isoformat()}..{end.isoformat()}"
+    request=Request(url, headers={"User-Agent":"Mozilla/5.0"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            payload=response.read(5*1024*1024+1)
+        if len(payload)>5*1024*1024:
+            return [], Issue("Error","Market Data",f"Yahoo response exceeded 5 MB safety limit for {symbol}.",source)
+        data=json.loads(payload.decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return [], Issue("Error","Market Data",f"Could not fetch Yahoo Finance prices for {symbol} ({ys}): {exc}",url)
+    chart=(data or {}).get("chart",{})
+    err=chart.get("error")
+    if err:
+        msg=err.get("description") or err.get("code") or str(err)
+        return [], Issue("Review","Market Data",f"Yahoo Finance returned no data for {symbol} ({ys}): {msg}",source)
+    results=chart.get("result") or []
+    if not results:
+        return [], Issue("Review","Market Data",f"Yahoo Finance returned no result for {symbol} ({ys}).",source)
+    result=results[0]
+    timestamps=result.get("timestamp") or []
+    quotes=((result.get("indicators") or {}).get("quote") or [{}])[0]
+    closes=quotes.get("close") or []
+    highs=quotes.get("high") or []
+    out=[]
+    for i, ts in enumerate(timestamps):
+        if ts is None: continue
+        d=(datetime(1970,1,1) + timedelta(seconds=int(ts))).date()
+        close=num(closes[i]) if i < len(closes) else None
+        high=num(highs[i]) if i < len(highs) else None
+        if close is not None:
+            out.append((d,close,high,i+2))
+    if not out:
+        return [], Issue("Review","Market Data",f"Yahoo Finance returned no usable close rows for {symbol} ({ys}) in {start.isoformat()}..{end.isoformat()}.",source)
+    return sorted(out), None
+
+
+def fetch_market_series(symbol: str, start: date, end: date, *, ticker: str | None = None):
+    """Fetch daily close/high rows from free market-data APIs (date-range only).
+
+    Tries Stooq first, then Yahoo Finance chart API. Returns (series, source, issues).
+    """
+    issues=[]
+    series, issue = fetch_stooq_series(symbol, start, end, ticker=ticker)
+    if series:
+        return series, f"Stooq {stooq_symbol(symbol)}", issues
+    stooq_issue=issue
+    series, issue = fetch_yahoo_series(symbol, start, end, ticker=ticker)
+    if series:
+        if stooq_issue:
+            issues.append(Issue("Info","Market Data",f"Stooq unavailable for {symbol} ({stooq_issue.message}); used Yahoo Finance instead.",f"Yahoo {yahoo_symbol(symbol)} {start.isoformat()}..{end.isoformat()}"))
+        return series, f"Yahoo Finance {yahoo_symbol(symbol)}", issues
+    # Both failed: report both.
+    if stooq_issue: issues.append(stooq_issue)
+    if issue: issues.append(issue)
+    return [], "", issues
+
+
 def _statement_end_date(text: str) -> date | None:
     for line in text.splitlines()[:4]:
         if "for the period" not in line.lower():continue
@@ -423,12 +578,15 @@ def make_output(*, fy_start: int, gl_paths: list[str] | None = None, holding_pat
     symbols=sorted({x['symbol'] for x in lots if x['symbol']})
     feed_files={};data_root=normalize_data_root(data_root)
     if use_repo_rates and not data_root and rate_currency.upper()=="USD":
-        feed_files,feed_issues=fetch_live_feed_data(include_stock=bool(symbols and not market_path))
+        feed_files,feed_issues=fetch_live_feed_data(include_stock=False, currency=rate_currency.upper())
         issues.extend(feed_issues)
-    if data_root and not market_path:
+    # Manual/local workbook override for stock prices. Otherwise prices come from Stooq (API-only).
+    market_workbook=None
+    if market_path:
+        market_workbook=market_path
+    elif data_root:
         bundled_market=data_root/"stock-history"/"US_Stock_History.xlsx"
-        if bundled_market.exists():market_path=str(bundled_market)
-    market_blob=feed_files.get("data/stock-history/US_Stock_History.xlsx")
+        if bundled_market.exists():market_workbook=str(bundled_market)
     if not gl_paths:issues.append(Issue("Review","G&L Import","No G&L sale workbook supplied; Capital Gains will be empty unless another supported transaction source is provided."))
     if not holding_paths:
         issues.append(Issue("Review","FA Completeness","No ByStatus Sellable workbook supplied. FA/AL share lots may be incomplete; the report will still be generated."))
@@ -470,28 +628,42 @@ def make_output(*, fy_start: int, gl_paths: list[str] | None = None, holding_pat
             if not any(x["symbol"]==sym and x["date"]==required_date for x in pdf_positions):
                 issues.append(Issue("Review","PDF Coverage",f"No parsed {sym} PDF position balance exactly on {required_date} ({label}); obtain the dated statement or document a manual reconciliation."))
     price_data={}; price_sheets={}
-    market_source=market_path or market_blob
-    market_source_label=(str(market_path) if market_path else
-                         f"{FEED_REPOSITORY} @ {FEED_BRANCH} | data/stock-history/US_Stock_History.xlsx" if market_blob else "")
-    if market_source is not None and symbols:
+    if market_workbook is not None and symbols:
+        market_source_label=str(market_workbook)
         try:
-            source_wb=_open_workbook_source(market_source)
+            source_wb=_open_workbook_source(market_workbook)
             available_sheets=source_wb.sheetnames;source_wb.close()
             for sym in symbols:
                 market_sheets.setdefault(sym,next((name for name in available_sheets if name.upper()==sym),""))
         except Exception as exc:
             issues.append(Issue("Error","Market Data",f"Could not read stock-history workbook: {exc}",market_source_label))
-    for sym in symbols:
-        sheet=market_sheets.get(sym,"")
-        if not sheet:
-            issues.append(Issue("Review","Market Data",f"No price-history worksheet is available for {sym}.",market_source_label)); continue
-        if market_source is None:
-            issues.append(Issue("Review","Market Data",f"No stock-history data were fetched for {sym}.",market_source_label));continue
-        try:
-            series,err=read_market_sheet(market_source,sheet)
-            if err: issues.append(Issue("Review","Market Data",f"{sym}: {err}",f"{market_source_label} | {sheet}"))
-            else:price_data[sym]=series;price_sheets[sym]=sheet
-        except Exception as exc: issues.append(Issue("Error","Market Data",f"{sym}: {exc}",f"{market_source_label} | {sheet}"))
+        for sym in symbols:
+            sheet=market_sheets.get(sym,"")
+            if not sheet:
+                issues.append(Issue("Review","Market Data",f"No price-history worksheet is available for {sym}.",market_source_label)); continue
+            try:
+                series,err=read_market_sheet(market_workbook,sheet)
+                if err: issues.append(Issue("Review","Market Data",f"{sym}: {err}",f"{market_source_label} | {sheet}"))
+                else:price_data[sym]=series;price_sheets[sym]=sheet
+            except Exception as exc: issues.append(Issue("Error","Market Data",f"{sym}: {exc}",f"{market_source_label} | {sheet}"))
+    elif symbols:
+        # API-only auto mode: fetch only the required date window per symbol.
+        # Tries Stooq first, then Yahoo Finance chart API as fallback.
+        def _fetch_symbol(sym):
+            window=market_date_window(lots, sym, cy_end, fy_end)
+            if not window:
+                return sym, [], None, None, "", [Issue("Review","Market Data",f"No lot dates available to compute a price window for {sym}.",sym)]
+            start,end=window
+            series,source,fetch_issues=fetch_market_series(sym, start, end)
+            return sym, series, start, end, source, fetch_issues
+        with ThreadPoolExecutor(max_workers=min(4,max(1,len(symbols)))) as executor:
+            for sym,series,start,end,source,fetch_issues in executor.map(_fetch_symbol, symbols):
+                for issue in fetch_issues: issues.append(issue)
+                if series:
+                    price_data[sym]=series
+                    price_sheets[sym]=f"{source} {start.isoformat()}..{end.isoformat()}"
+                elif not fetch_issues:
+                    issues.append(Issue("Review","Market Data",f"No market price series returned for {sym}.",sym))
 
     rate_audit={};rbi_fallbacks={}
     def rate_for(d, preceding=False):
@@ -611,6 +783,10 @@ def make_output(*, fy_start: int, gl_paths: list[str] | None = None, holding_pat
             item.update(peak_price=peak[1],peak_date=peak[0],peak_rate=pr[1] if pr else None,
                         peak_rate_date=pr[0] if pr else None,
                         peak_inr=item['quantity']*peak[1]*pr[1] if pr else None)
+        else:
+            item.update(peak_price=None,peak_date=None,peak_rate=None,peak_rate_date=None,peak_inr=None)
+            if price_data.get(sym):
+                issues.append(Issue("Review","FA Valuation",f"No daily close found for {sym} in holding window {start} to {end}; peak value left blank.",price_sheets.get(sym,"")))
         # Reconciliation against imported source calculations: USD cost/proceeds are source data,
         # but no source worksheet calculation values are copied into generated schedules.
         reconciliation.append([sym,item['acquired'],item['source'],"FA closing value",None,item['closing_inr'],None,"Independent close × shares × supplied INR rate"])
@@ -678,7 +854,7 @@ def make_output(*, fy_start: int, gl_paths: list[str] | None = None, holding_pat
     add_sheet("Other Income","OTHER FOREIGN INCOME",["Income Type","Date","Gross FC","Foreign Tax Withheld FC","Currency","FX Rate","FX Reference Date","Gross INR","Tax INR","Classification / Review","PDF Source Reference"],other_income_rows,"Interest Income and any unmatched withholding parsed from PDF cash-flow activity; confirm completeness, source and Indian tax treatment.")
     fx_rows=list(rate_audit.values())
     if use_repo_rates:
-        feed_caption=(f"Live GitHub daily-feed branch {FEED_BRANCH}; fetched in memory." if feed_files else
+        feed_caption=(f"Live exchange-rate feed {RATE_FEED_REPOSITORY}@{RATE_FEED_REF} ({RATE_FEED_DATA_PATH}); fetched in memory." if feed_files else
                       f"Local repository feed folder: {data_root}" if data_root else "Live repository feed unavailable.")
         rate_caption=f"{feed_caption} | currency USD | SBI TT BUY primary, RBI reference fallback only if no prior SBI rate exists."
     elif rate_path:rate_caption=f"Custom rate workbook: {Path(rate_path).name} | sheet {rate_sheet}"
