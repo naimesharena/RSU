@@ -97,35 +97,56 @@ def normalize_data_root(path: str | Path | None):
     return candidate
 
 
-FEED_REPOSITORY="naimesharena/RSU"
-FEED_BRANCH="arena/d0bb8a22-rsu"
-FEED_FILES=(
-    "data/stock-history/US_Stock_History.xlsx",
-    "data/SBI-TT-rate/USD.xlsx",
-    "data/RBI-reference-rate/USD.xlsx",
-)
+# Stock-price feed (market-history workbook).
+STOCK_FEED_REPOSITORY="naimesharena/RSU"
+STOCK_FEED_REF="arena/d0bb8a22-rsu"
+STOCK_FEED_FILE="data/stock-history/US_Stock_History.xlsx"
+
+# Exchange-rate feed (SBI TT BUY primary, RBI reference fallback).
+# Pinned to the requested exchange-rate repository/commit.
+RATE_FEED_REPOSITORY="naimesharena/exchange-rate"
+RATE_FEED_REF="064b008b4df45d221279359a601d4c34e2fa116a"
+RATE_FEED_DATA_PATH="exchange rate/data"
 
 
-def fetch_live_feed_data(include_stock=True):
-    """Fetch required feed blobs on demand into memory; never persist them locally."""
-    requested_files=FEED_FILES if include_stock else tuple(path for path in FEED_FILES if "stock-history" not in path)
-    def fetch_one(relative_path):
-        api_url=(f"https://api.github.com/repos/{FEED_REPOSITORY}/contents/"
-                 f"{quote(relative_path,safe='/')}?{urlencode({'ref':FEED_BRANCH})}")
-        request=Request(api_url,headers={"Accept":"application/vnd.github.raw+json",
-                                         "User-Agent":"RSU-tax-working-tool"})
-        try:
-            with urlopen(request,timeout=20) as response:payload=response.read(50*1024*1024+1)
-            if len(payload)>50*1024*1024:raise ValueError("Feed file exceeded 50 MB safety limit")
-            if not payload:raise ValueError("GitHub returned an empty feed file")
-            return relative_path,payload,None
-        except Exception as exc:
-            return relative_path,None,Issue("Error","Daily Feed Fetch",
-                f"Could not fetch {relative_path} from {FEED_BRANCH}: {exc}.",relative_path)
+def _fetch_repo_file(repository, ref, remote_path, *, canonical_key=None, error_area="Daily Feed Fetch"):
+    """Fetch one file from a GitHub repo via the Contents API (raw)."""
+    api_url=(f"https://api.github.com/repos/{repository}/contents/"
+             f"{quote(remote_path, safe='/')}?{urlencode({'ref': ref})}")
+    request=Request(api_url,headers={"Accept":"application/vnd.github.raw+json",
+                                     "User-Agent":"RSU-tax-working-tool"})
+    key=canonical_key or remote_path
+    try:
+        with urlopen(request,timeout=20) as response:payload=response.read(50*1024*1024+1)
+        if len(payload)>50*1024*1024:raise ValueError("Feed file exceeded 50 MB safety limit")
+        if not payload:raise ValueError("GitHub returned an empty feed file")
+        return key,payload,None
+    except Exception as exc:
+        return key,None,Issue("Error",error_area,
+            f"Could not fetch {remote_path} from {repository}@{ref}: {exc}.",remote_path)
+
+
+def fetch_live_feed_data(include_stock=True, currency="USD"):
+    """Fetch required feed blobs on demand into memory; never persist them locally.
+
+    Stock history comes from the RSU stock feed. Exchange rates come from the
+    pinned exchange-rate repository (SBI TT BUY / RBI reference).
+    """
+    currency=currency.upper()
+    requests=[]
+    if include_stock:
+        requests.append((STOCK_FEED_REPOSITORY,STOCK_FEED_REF,STOCK_FEED_FILE,STOCK_FEED_FILE))
+    for name in ("SBI-TT-rate","RBI-reference-rate"):
+        canonical=f"data/{name}/{currency}.xlsx"
+        remote=f"{RATE_FEED_DATA_PATH}/{name}/{currency}.xlsx"
+        requests.append((RATE_FEED_REPOSITORY,RATE_FEED_REF,remote,canonical))
     blobs={};issues=[]
-    with ThreadPoolExecutor(max_workers=len(requested_files)) as executor:
-        for relative_path,payload,issue in executor.map(fetch_one,requested_files):
-            if payload is not None:blobs[relative_path]=payload
+    def fetch_one(spec):
+        repo,ref,remote_path,canonical_key=spec
+        return _fetch_repo_file(repo,ref,remote_path,canonical_key=canonical_key)
+    with ThreadPoolExecutor(max_workers=len(requests)) as executor:
+        for key,payload,issue in executor.map(fetch_one,requests):
+            if payload is not None:blobs[key]=payload
             if issue:issues.append(issue)
     return blobs,issues
 
@@ -153,7 +174,7 @@ def load_repository_rates(data_root: str | Path | None, currency="USD", feed_fil
     sbi_source=feed_files.get(sbi_relative)
     if sbi_source is None and sbi_path and sbi_path.exists():sbi_source=sbi_path
     if sbi_source is not None:
-        source_label=(f"{sbi_relative} ({FEED_BRANCH})" if isinstance(sbi_source,(bytes,bytearray,memoryview)) else str(sbi_path))
+        source_label=(f"{sbi_relative} ({RATE_FEED_REPOSITORY}@{RATE_FEED_REF})" if isinstance(sbi_source,(bytes,bytearray,memoryview)) else str(sbi_path))
         try:
             wb=_open_workbook_source(sbi_source)
             ws=next((ws for ws in wb.worksheets if ws.title.upper()==currency),wb[wb.sheetnames[0]])
@@ -184,7 +205,7 @@ def load_repository_rates(data_root: str | Path | None, currency="USD", feed_fil
     rbi_source=feed_files.get(rbi_relative)
     if rbi_source is None and rbi_path and rbi_path.exists():rbi_source=rbi_path
     if rbi_source is not None:
-        source_label=(f"{rbi_relative} ({FEED_BRANCH})" if isinstance(rbi_source,(bytes,bytearray,memoryview)) else str(rbi_path))
+        source_label=(f"{rbi_relative} ({RATE_FEED_REPOSITORY}@{RATE_FEED_REF})" if isinstance(rbi_source,(bytes,bytearray,memoryview)) else str(rbi_path))
         try:
             wb=_open_workbook_source(rbi_source)
             ws=next((ws for ws in wb.worksheets if ws.title.upper()==currency),wb[wb.sheetnames[0]])
@@ -472,7 +493,7 @@ def make_output(*, fy_start: int, gl_paths: list[str] | None = None, holding_pat
     price_data={}; price_sheets={}
     market_source=market_path or market_blob
     market_source_label=(str(market_path) if market_path else
-                         f"{FEED_REPOSITORY} @ {FEED_BRANCH} | data/stock-history/US_Stock_History.xlsx" if market_blob else "")
+                         f"{STOCK_FEED_REPOSITORY} @ {STOCK_FEED_REF} | {STOCK_FEED_FILE}" if market_blob else "")
     if market_source is not None and symbols:
         try:
             source_wb=_open_workbook_source(market_source)
@@ -678,7 +699,7 @@ def make_output(*, fy_start: int, gl_paths: list[str] | None = None, holding_pat
     add_sheet("Other Income","OTHER FOREIGN INCOME",["Income Type","Date","Gross FC","Foreign Tax Withheld FC","Currency","FX Rate","FX Reference Date","Gross INR","Tax INR","Classification / Review","PDF Source Reference"],other_income_rows,"Interest Income and any unmatched withholding parsed from PDF cash-flow activity; confirm completeness, source and Indian tax treatment.")
     fx_rows=list(rate_audit.values())
     if use_repo_rates:
-        feed_caption=(f"Live GitHub daily-feed branch {FEED_BRANCH}; fetched in memory." if feed_files else
+        feed_caption=(f"Live exchange-rate feed {RATE_FEED_REPOSITORY}@{RATE_FEED_REF} ({RATE_FEED_DATA_PATH}); fetched in memory." if feed_files else
                       f"Local repository feed folder: {data_root}" if data_root else "Live repository feed unavailable.")
         rate_caption=f"{feed_caption} | currency USD | SBI TT BUY primary, RBI reference fallback only if no prior SBI rate exists."
     elif rate_path:rate_caption=f"Custom rate workbook: {Path(rate_path).name} | sheet {rate_sheet}"

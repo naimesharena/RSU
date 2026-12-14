@@ -19,16 +19,37 @@ class CoreTests(unittest.TestCase):
             blobs,issues=fetch_live_feed_data()
             self.assertFalse(issues)
             self.assertIn("data/stock-history/US_Stock_History.xlsx",blobs)
+            self.assertIn("data/SBI-TT-rate/USD.xlsx",blobs)
+            self.assertIn("data/RBI-reference-rate/USD.xlsx",blobs)
             self.assertEqual(len(blobs),3)
             self.assertNotIn("final Calculation sheet-2025-26- DEEPAK.xlsx",blobs)
             self.assertTrue(all(isinstance(value,bytes) for value in blobs.values()))
-            self.assertTrue(all("arena%2Fd0bb8a22-rsu" in call.args[0].full_url for call in fetch.call_args_list))
+            urls=[call.args[0].full_url for call in fetch.call_args_list]
             self.assertEqual(fetch.call_count,3)
+            # Stock history stays on the RSU stock feed.
+            stock_urls=[u for u in urls if "stock-history" in u]
+            self.assertEqual(len(stock_urls),1)
+            self.assertIn("naimesharena/RSU",stock_urls[0])
+            self.assertIn("arena%2Fd0bb8a22-rsu",stock_urls[0])
+            # Exchange rates come from the pinned exchange-rate repo/commit/path.
+            rate_urls=[u for u in urls if "SBI-TT-rate" in u or "RBI-reference-rate" in u]
+            self.assertEqual(len(rate_urls),2)
+            self.assertTrue(all("naimesharena/exchange-rate" in u for u in rate_urls))
+            self.assertTrue(all("064b008b4df45d221279359a601d4c34e2fa116a" in u for u in rate_urls))
+            self.assertTrue(all("exchange%20rate/data/" in u for u in rate_urls))
+            self.assertTrue(any("SBI-TT-rate/USD.xlsx" in u for u in rate_urls))
+            self.assertTrue(any("RBI-reference-rate/USD.xlsx" in u for u in rate_urls))
+
             rates_only,issues=fetch_live_feed_data(include_stock=False)
             self.assertFalse(issues)
             self.assertNotIn("data/stock-history/US_Stock_History.xlsx",rates_only)
+            self.assertIn("data/SBI-TT-rate/USD.xlsx",rates_only)
+            self.assertIn("data/RBI-reference-rate/USD.xlsx",rates_only)
             self.assertEqual(len(rates_only),2)
             self.assertEqual(fetch.call_count,5) # no persistent cache; fetch only when requested
+            rates_only_urls=[call.args[0].full_url for call in fetch.call_args_list[3:]]
+            self.assertTrue(all("naimesharena/exchange-rate" in u for u in rates_only_urls))
+            self.assertTrue(all("064b008b4df45d221279359a601d4c34e2fa116a" in u for u in rates_only_urls))
 
     def test_repo_rate_priority_and_rbi_fallback(self):
         with tempfile.TemporaryDirectory() as d:
