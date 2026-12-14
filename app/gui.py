@@ -78,7 +78,7 @@ class TaxWorkingApp(tk.Tk):
         middle=ttk.Frame(main);middle.pack(fill="both",expand=True)
         left=ttk.Frame(middle,style="Card.TFrame",padding=14);left.pack(side="left",fill="both",expand=True,padx=(0,8))
         ttk.Label(left,text="3  Choose source worksheets",style="Section.TLabel").pack(anchor="w")
-        ttk.Label(left,text="Auto mode fetches stock closes from Stooq for the required date range per ticker (no full-history download). Select a custom stock workbook only as an override; if you do, map ticker sheets here. Reads Date and Close/Last; peak uses highest close, not intraday High.",background="#ffffff",foreground="#607086",wraplength=485).pack(anchor="w",pady=(5,8))
+        ttk.Label(left,text="Auto mode fetches stock closes from free market APIs (Stooq, then Yahoo Finance fallback) for the required date range per ticker (no full-history download). Select a custom stock workbook only as an override; if you do, map ticker sheets here. Reads Date and Close/Last; peak uses highest close, not intraday High.",background="#ffffff",foreground="#607086",wraplength=485).pack(anchor="w",pady=(5,8))
         self.map_frame=ttk.Frame(left,style="Card.TFrame");self.map_frame.pack(fill="both",expand=True)
         self.map_canvas=tk.Canvas(self.map_frame,bg="white",highlightthickness=0)
         self.map_scroll=ttk.Scrollbar(self.map_frame,orient="vertical",command=self.map_canvas.yview)
@@ -101,7 +101,7 @@ class TaxWorkingApp(tk.Tk):
         self._update_file_tabs()
         note=ttk.Label(main,text="Important: draft working tool only. Validate source completeness, applicable Schedule FA instructions, conversion rules, capital-gains classification, FTC and notified AY forms with a qualified tax professional.",style="Sub.TLabel",wraplength=1020)
         note.pack(anchor="w",pady=(12,0))
-        self.status.configure(text="Auto mode fetches exchange-rate feed files and Stooq stock prices (date-range only) in memory when Generate is clicked.")
+        self.status.configure(text="Auto mode fetches exchange-rate feed files and market-API stock prices (date-range only) in memory when Generate is clicked.")
 
     def file_row(self,parent,label,var,command):
         r=ttk.Frame(parent,style="Card.TFrame");r.pack(fill="x",pady=(8,0))
@@ -146,12 +146,12 @@ class TaxWorkingApp(tk.Tk):
                 self._render_maps(names)
             except Exception as e:messagebox.showwarning("Stock feed",f"Could not load repository stock workbook: {e}")
         elif self.use_repo_rates.get():
-            self.status.configure(text="Feed folder selected for rate files. Stock prices will be fetched from Stooq (API-only) unless you select a stock workbook.")
+            self.status.configure(text="Feed folder selected for rate files. Stock prices will be fetched from market APIs (Stooq/Yahoo, date-range only) unless you select a stock workbook.")
 
     def _source_mode_changed(self):
         if self.use_repo_rates.get():
-            self.status.configure(text="Auto mode: exchange-rate feed + Stooq stock prices (date-range only) will be fetched in memory when Generate is clicked.")
-        else:self.status.configure(text="Manual workbook mode selected. The custom exchange-rate sheet will be used; stock prices still use Stooq unless a stock workbook is selected.")
+            self.status.configure(text="Auto mode: exchange-rate feed + market-API stock prices (Stooq/Yahoo, date-range only) will be fetched in memory when Generate is clicked.")
+        else:self.status.configure(text="Manual workbook mode selected. The custom exchange-rate sheet will be used; stock prices still use market APIs unless a stock workbook is selected.")
 
     def _period_update(self):
         try:y=int(self.fy.get()); self.period_label.configure(text=f"FY {y}–{str(y+1)[-2:]}  |  FA: 01-Jan-{y} to 31-Dec-{y}  |  AL: 31-Mar-{y+1}")

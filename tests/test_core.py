@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import json
 from datetime import datetime
 from io import BytesIO
 from unittest.mock import patch
@@ -7,7 +8,8 @@ from pathlib import Path
 from openpyxl import Workbook, load_workbook
 from app.core import (make_output, _extract_pdf_stock_positions, _extract_pdf_cash_events,
                       read_holding_files, load_repository_rates, lookup_repository_rate,
-                      fetch_live_feed_data, stooq_symbol, market_date_window, fetch_stooq_series)
+                      fetch_live_feed_data, stooq_symbol, market_date_window, fetch_stooq_series,
+                      fetch_yahoo_series, fetch_market_series, yahoo_symbol)
 
 class CoreTests(unittest.TestCase):
     def test_live_feed_fetch_is_on_demand_and_memory_only(self):
@@ -120,6 +122,56 @@ class CoreTests(unittest.TestCase):
             self.assertIsNotNone(issue)
             self.assertEqual(issue.severity, "Error")
             self.assertIn("boom", issue.message)
+
+    def test_fetch_yahoo_series_parses_chart_json(self):
+        # 2024-01-15 00:00:00 UTC and 2025-01-01 00:00:00 UTC
+        payload={
+            "chart":{"result":[{"timestamp":[1705276800,1735689600],
+                                 "indicators":{"quote":[{"close":[150.0,180.0],"high":[155.0,185.0],"open":[1,1],"low":[1,1],"volume":[1,1]}]}}],"error":None}
+        }
+        class Response:
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read(self,limit):return json.dumps(payload).encode()
+        with patch("app.core.urlopen",return_value=Response()) as fetch:
+            series,issue=fetch_yahoo_series("AMD", datetime(2024,1,5).date(), datetime(2025,12,31).date())
+            self.assertIsNone(issue)
+            self.assertEqual(len(series),2)
+            self.assertEqual(series[0][0].isoformat(),"2024-01-15")
+            self.assertEqual(series[0][1],150.0)
+            self.assertEqual(series[0][2],155.0)
+            self.assertEqual(series[1][0].isoformat(),"2025-01-01")
+            self.assertEqual(series[1][1],180.0)
+            url=fetch.call_args.args[0].full_url
+            self.assertIn("query1.finance.yahoo.com/v8/finance/chart/AMD", url)
+            self.assertIn("interval=1d", url)
+            self.assertIn("period1=", url)
+            self.assertIn("period2=", url)
+
+    def test_fetch_market_series_falls_back_to_yahoo_when_stooq_blocked(self):
+        yahoo_payload={
+            "chart":{"result":[{"timestamp":[1705276800],
+                                 "indicators":{"quote":[{"close":[150.0],"high":[155.0],"open":[1],"low":[1],"volume":[1]}]}}],"error":None}
+        }
+        class Response:
+            def __init__(self, payload): self.payload=payload
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read(self,limit):return self.payload
+        def fake_urlopen(request, timeout=20):
+            url=request.full_url
+            if "stooq.com" in url:
+                return Response(b"<!DOCTYPE html><html>blocked</html>")
+            if "yahoo.com" in url:
+                return Response(json.dumps(yahoo_payload).encode())
+            raise RuntimeError("unexpected url: "+url)
+        with patch("app.core.urlopen",side_effect=fake_urlopen):
+            series,source,issues=fetch_market_series("AMD", datetime(2024,1,5).date(), datetime(2025,12,31).date())
+            self.assertEqual(len(series),1)
+            self.assertEqual(series[0][1],150.0)
+            self.assertIn("Yahoo", source)
+            # Stooq failure should be recorded as info (fallback succeeded).
+            self.assertTrue(any(i.severity=="Info" and "Yahoo Finance instead" in i.message for i in issues))
 
     def test_repo_rate_priority_and_rbi_fallback(self):
         with tempfile.TemporaryDirectory() as d:

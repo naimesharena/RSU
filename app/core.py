@@ -12,6 +12,7 @@ from typing import Any, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO, StringIO
 import csv
+import json
 import re
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -401,6 +402,80 @@ def fetch_stooq_series(symbol: str, start: date, end: date, *, ticker: str | Non
     return sorted(out), None
 
 
+def yahoo_symbol(symbol: str) -> str:
+    """Map a US ticker to Yahoo Finance chart symbol (best-effort)."""
+    s=symbol.strip().upper()
+    # Yahoo uses '-' for share classes (BRK.B -> BRK-B).
+    return s.replace(".", "-")
+
+
+def fetch_yahoo_series(symbol: str, start: date, end: date, *, ticker: str | None = None):
+    """Fetch daily close/high rows from Yahoo Finance chart API for [start,end].
+
+    Returns (series, issue). series is [(date, close, high, row_no), ...] sorted.
+    """
+    ys=ticker or yahoo_symbol(symbol)
+    p1=int((datetime(start.year,start.month,start.day) - datetime(1970,1,1)).total_seconds())
+    p2=int((datetime(end.year,end.month,end.day) - datetime(1970,1,1)).total_seconds()) + 86399
+    params={"interval":"1d","period1":str(p1),"period2":str(p2),"events":"history","includeAdjustedClose":"false"}
+    url=f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(ys,safe='.-=')}?" + urlencode(params)
+    source=f"Yahoo Finance chart ({ys}) {start.isoformat()}..{end.isoformat()}"
+    request=Request(url, headers={"User-Agent":"Mozilla/5.0"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            payload=response.read(5*1024*1024+1)
+        if len(payload)>5*1024*1024:
+            return [], Issue("Error","Market Data",f"Yahoo response exceeded 5 MB safety limit for {symbol}.",source)
+        data=json.loads(payload.decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return [], Issue("Error","Market Data",f"Could not fetch Yahoo Finance prices for {symbol} ({ys}): {exc}",url)
+    chart=(data or {}).get("chart",{})
+    err=chart.get("error")
+    if err:
+        msg=err.get("description") or err.get("code") or str(err)
+        return [], Issue("Review","Market Data",f"Yahoo Finance returned no data for {symbol} ({ys}): {msg}",source)
+    results=chart.get("result") or []
+    if not results:
+        return [], Issue("Review","Market Data",f"Yahoo Finance returned no result for {symbol} ({ys}).",source)
+    result=results[0]
+    timestamps=result.get("timestamp") or []
+    quotes=((result.get("indicators") or {}).get("quote") or [{}])[0]
+    closes=quotes.get("close") or []
+    highs=quotes.get("high") or []
+    out=[]
+    for i, ts in enumerate(timestamps):
+        if ts is None: continue
+        d=(datetime(1970,1,1) + timedelta(seconds=int(ts))).date()
+        close=num(closes[i]) if i < len(closes) else None
+        high=num(highs[i]) if i < len(highs) else None
+        if close is not None:
+            out.append((d,close,high,i+2))
+    if not out:
+        return [], Issue("Review","Market Data",f"Yahoo Finance returned no usable close rows for {symbol} ({ys}) in {start.isoformat()}..{end.isoformat()}.",source)
+    return sorted(out), None
+
+
+def fetch_market_series(symbol: str, start: date, end: date, *, ticker: str | None = None):
+    """Fetch daily close/high rows from free market-data APIs (date-range only).
+
+    Tries Stooq first, then Yahoo Finance chart API. Returns (series, source, issues).
+    """
+    issues=[]
+    series, issue = fetch_stooq_series(symbol, start, end, ticker=ticker)
+    if series:
+        return series, f"Stooq {stooq_symbol(symbol)}", issues
+    stooq_issue=issue
+    series, issue = fetch_yahoo_series(symbol, start, end, ticker=ticker)
+    if series:
+        if stooq_issue:
+            issues.append(Issue("Info","Market Data",f"Stooq unavailable for {symbol} ({stooq_issue.message}); used Yahoo Finance instead.",f"Yahoo {yahoo_symbol(symbol)} {start.isoformat()}..{end.isoformat()}"))
+        return series, f"Yahoo Finance {yahoo_symbol(symbol)}", issues
+    # Both failed: report both.
+    if stooq_issue: issues.append(stooq_issue)
+    if issue: issues.append(issue)
+    return [], "", issues
+
+
 def _statement_end_date(text: str) -> date | None:
     for line in text.splitlines()[:4]:
         if "for the period" not in line.lower():continue
@@ -572,22 +647,23 @@ def make_output(*, fy_start: int, gl_paths: list[str] | None = None, holding_pat
                 else:price_data[sym]=series;price_sheets[sym]=sheet
             except Exception as exc: issues.append(Issue("Error","Market Data",f"{sym}: {exc}",f"{market_source_label} | {sheet}"))
     elif symbols:
-        # API-only auto mode: fetch only the required date window per symbol from Stooq.
+        # API-only auto mode: fetch only the required date window per symbol.
+        # Tries Stooq first, then Yahoo Finance chart API as fallback.
         def _fetch_symbol(sym):
             window=market_date_window(lots, sym, cy_end, fy_end)
             if not window:
-                return sym, [], None, None, Issue("Review","Market Data",f"No lot dates available to compute a price window for {sym}.",sym)
+                return sym, [], None, None, "", [Issue("Review","Market Data",f"No lot dates available to compute a price window for {sym}.",sym)]
             start,end=window
-            series,issue=fetch_stooq_series(sym, start, end)
-            return sym, series, start, end, issue
+            series,source,fetch_issues=fetch_market_series(sym, start, end)
+            return sym, series, start, end, source, fetch_issues
         with ThreadPoolExecutor(max_workers=min(4,max(1,len(symbols)))) as executor:
-            for sym,series,start,end,issue in executor.map(_fetch_symbol, symbols):
-                if issue: issues.append(issue)
+            for sym,series,start,end,source,fetch_issues in executor.map(_fetch_symbol, symbols):
+                for issue in fetch_issues: issues.append(issue)
                 if series:
                     price_data[sym]=series
-                    price_sheets[sym]=f"Stooq {stooq_symbol(sym)} {start.isoformat()}..{end.isoformat()}"
-                elif not issue:
-                    issues.append(Issue("Review","Market Data",f"No Stooq price series returned for {sym}.",stooq_symbol(sym)))
+                    price_sheets[sym]=f"{source} {start.isoformat()}..{end.isoformat()}"
+                elif not fetch_issues:
+                    issues.append(Issue("Review","Market Data",f"No market price series returned for {sym}.",sym))
 
     rate_audit={};rbi_fallbacks={}
     def rate_for(d, preceding=False):
