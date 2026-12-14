@@ -371,7 +371,7 @@ def fetch_stooq_series(symbol: str, start: date, end: date, *, ticker: str | Non
     params={"s": stooq, "d1": start.strftime("%Y%m%d"), "d2": end.strftime("%Y%m%d"), "i": "d"}
     url="https://stooq.com/q/d/l/?" + urlencode(params)
     source=f"Stooq daily CSV ({stooq}) {start.isoformat()}..{end.isoformat()}"
-    request=Request(url, headers={"User-Agent":"RSU-tax-working-tool"})
+    request=Request(url, headers={"User-Agent":"Mozilla/5.0 (compatible; RSU-tax-working-tool/1.0)"})
     try:
         with urlopen(request, timeout=20) as response:
             payload=response.read(5*1024*1024+1)
@@ -382,16 +382,22 @@ def fetch_stooq_series(symbol: str, start: date, end: date, *, ticker: str | Non
         return [], Issue("Error","Market Data",f"Could not fetch Stooq prices for {symbol} ({stooq}): {exc}",url)
     if not text or text.lower().startswith("no data") or text.lower().startswith("exceeded"):
         return [], Issue("Review","Market Data",f"No Stooq data returned for {symbol} ({stooq}) in {start.isoformat()}..{end.isoformat()}.",source)
+    # Stooq can return an HTML page (hit limit / block) instead of CSV.
+    head=text[:200].lower()
+    if head.startswith("<!") or head.startswith("<html") or "<html" in head:
+        return [], Issue("Error","Market Data",f"Stooq returned an HTML page (not CSV) for {symbol} ({stooq}); the daily limit may be reached or the request was blocked.",source)
     reader=csv.DictReader(StringIO(text))
     out=[]
     for rn, row in enumerate(reader, 2):
-        d=as_date(row.get("Date"))
-        close=num(row.get("Close"))
-        high=num(row.get("High"))
+        row_ci={str(k).strip().lower(): v for k, v in row.items() if k}
+        d=as_date(row_ci.get("date"))
+        close=num(row_ci.get("close"))
+        high=num(row_ci.get("high"))
         if d and close is not None:
             out.append((d,close,high,rn))
     if not out:
-        return [], Issue("Review","Market Data",f"Stooq CSV for {symbol} ({stooq}) contained no usable Date/Close rows.",source)
+        preview=text[:120].replace("\n"," ")
+        return [], Issue("Review","Market Data",f"Stooq CSV for {symbol} ({stooq}) contained no usable Date/Close rows. Response preview: {preview}",source)
     return sorted(out), None
 
 

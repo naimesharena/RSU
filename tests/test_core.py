@@ -102,6 +102,17 @@ class CoreTests(unittest.TestCase):
             self.assertIsNotNone(issue)
             self.assertIn("No Stooq data", issue.message)
 
+    def test_fetch_stooq_series_rejects_html_page(self):
+        class Response:
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read(self,limit):return b"<!DOCTYPE html><html><body>limit</body></html>"
+        with patch("app.core.urlopen",return_value=Response()):
+            series,issue=fetch_stooq_series("QCOM", datetime(2024,1,1).date(), datetime(2024,12,31).date())
+            self.assertEqual(series,[])
+            self.assertIsNotNone(issue)
+            self.assertIn("HTML page", issue.message)
+
     def test_fetch_stooq_series_reports_fetch_error(self):
         with patch("app.core.urlopen",side_effect=RuntimeError("boom")):
             series,issue=fetch_stooq_series("QCOM", datetime(2024,1,1).date(), datetime(2024,12,31).date())
