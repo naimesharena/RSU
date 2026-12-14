@@ -26,17 +26,15 @@ class CoreTests(unittest.TestCase):
             self.assertTrue(all(isinstance(value,bytes) for value in blobs.values()))
             urls=[call.args[0].full_url for call in fetch.call_args_list]
             self.assertEqual(fetch.call_count,3)
-            # Stock history stays on the RSU stock feed.
+            # All feed files come from the pinned exchange-rate repo/commit/path.
+            self.assertTrue(all("naimesharena/exchange-rate" in u for u in urls))
+            self.assertTrue(all("064b008b4df45d221279359a601d4c34e2fa116a" in u for u in urls))
+            self.assertTrue(all("exchange%20rate/data/" in u for u in urls))
             stock_urls=[u for u in urls if "stock-history" in u]
             self.assertEqual(len(stock_urls),1)
-            self.assertIn("naimesharena/RSU",stock_urls[0])
-            self.assertIn("arena%2Fd0bb8a22-rsu",stock_urls[0])
-            # Exchange rates come from the pinned exchange-rate repo/commit/path.
+            self.assertIn("stock-history/US_Stock_History.xlsx",stock_urls[0])
             rate_urls=[u for u in urls if "SBI-TT-rate" in u or "RBI-reference-rate" in u]
             self.assertEqual(len(rate_urls),2)
-            self.assertTrue(all("naimesharena/exchange-rate" in u for u in rate_urls))
-            self.assertTrue(all("064b008b4df45d221279359a601d4c34e2fa116a" in u for u in rate_urls))
-            self.assertTrue(all("exchange%20rate/data/" in u for u in rate_urls))
             self.assertTrue(any("SBI-TT-rate/USD.xlsx" in u for u in rate_urls))
             self.assertTrue(any("RBI-reference-rate/USD.xlsx" in u for u in rate_urls))
 

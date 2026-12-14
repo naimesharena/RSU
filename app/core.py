@@ -98,9 +98,10 @@ def normalize_data_root(path: str | Path | None):
 
 
 # Stock-price feed (market-history workbook).
-STOCK_FEED_REPOSITORY="naimesharena/RSU"
-STOCK_FEED_REF="arena/d0bb8a22-rsu"
-STOCK_FEED_FILE="data/stock-history/US_Stock_History.xlsx"
+# Pinned to the requested exchange-rate repository/commit.
+STOCK_FEED_REPOSITORY="naimesharena/exchange-rate"
+STOCK_FEED_REF="064b008b4df45d221279359a601d4c34e2fa116a"
+STOCK_FEED_FILE="exchange rate/data/stock-history/US_Stock_History.xlsx"
 
 # Exchange-rate feed (SBI TT BUY primary, RBI reference fallback).
 # Pinned to the requested exchange-rate repository/commit.
@@ -135,7 +136,8 @@ def fetch_live_feed_data(include_stock=True, currency="USD"):
     currency=currency.upper()
     requests=[]
     if include_stock:
-        requests.append((STOCK_FEED_REPOSITORY,STOCK_FEED_REF,STOCK_FEED_FILE,STOCK_FEED_FILE))
+        # Canonical key stays stable for downstream lookups; remote path follows the pinned repo.
+        requests.append((STOCK_FEED_REPOSITORY,STOCK_FEED_REF,STOCK_FEED_FILE,"data/stock-history/US_Stock_History.xlsx"))
     for name in ("SBI-TT-rate","RBI-reference-rate"):
         canonical=f"data/{name}/{currency}.xlsx"
         remote=f"{RATE_FEED_DATA_PATH}/{name}/{currency}.xlsx"
